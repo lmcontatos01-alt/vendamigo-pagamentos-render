@@ -7,7 +7,7 @@ import path from 'node:path';
 import {
   createServer, centsToAmount, amountToCents, txidForOrder,
   timingSafeEqual, toFsValue, fromFsValue, firstPemBlock, webhookHmac,
-  configDiagnostics, ensureWebhookRegistered, webhookDiagnostics, getStatus, createCharge, lastChargeDiagnostics, classifyChargeError,
+  configDiagnostics, ensureWebhookRegistered, webhookDiagnostics, getStatus, createCharge, lastChargeDiagnostics, classifyChargeError, splitCalculation, efiFavorecido,
 } from '../src/server.js';
 
 async function withServer(env, deps, fn) {
@@ -352,4 +352,46 @@ test('charges: chave Pix inválida vira categoria segura sem segredo', async () 
   assert.ok(diag.lastChargeAt);
   assert.ok(!JSON.stringify(diag).includes('nao-expor'));
   assert.deepEqual(classifyChargeError({ status: 403, efiNome: 'acesso_negado' }), { status: 403, kind: 'forbidden' });
+});
+
+test('split: cálculo R$ 100 confere com as regras e favorecido exige conta Efí', () => {
+  // R$ 100 Pix 1,19%: loja 88,93; comissão líquida 9,88; taxa 1,19.
+  assert.deepEqual(splitCalculation({ totalCents: 10000, companyShareCents: 8893, commissionNetCents: 988, paymentFeeCents: 119 }),
+    { companyCents: 8893, platformCents: 1107, commissionNetCents: 988, feeCents: 119 });
+  assert.equal(splitCalculation({ totalCents: 10000, companyShareCents: 9000, commissionNetCents: 988, paymentFeeCents: 119 }), null);
+  assert.deepEqual(efiFavorecido({ efiDocumento: '12345678909', efiConta: '1234567' }), { cpf: '12345678909', conta: '1234567' });
+  assert.equal(efiFavorecido({ storePixKey: 'loja@exemplo.com' }), null);
+  assert.equal(efiFavorecido({ efiDocumento: '123', efiConta: '1234567' }), null);
+});
+
+test('charges: loja com conta Efí divide na hora; sem Pix marca falta', async () => {
+  const order = { companyId: 'loja1', paymentChannel: 'aplicativo', payment: 'Pix pelo aplicativo (QR Code)', status: 'novo', paymentStatus: 'aguardando-provedor', totalCents: 10000, paymentAmountCents: 10000, companyShareCents: 8893, commissionNetCents: 988, paymentFeeCents: 119 };
+  const calls = []; let saved = null;
+  const r = await createCharge({ EFI_PIX_KEY: 'chave-teste' }, 'pedido-split', {
+    fsGet: async coll => coll === 'companyPrivate' ? { storePixKey: 'loja@exemplo.com', efiDocumento: '12345678909', efiConta: '1234567' } : order,
+    fsCommit: async writes => { saved = writes[0].fields; },
+    efiJson: async (path, init = {}) => {
+      calls.push([init.method || 'GET', path, init.body || '']);
+      if (path === '/v2/gn/split/config') return { id: 'split123' };
+      if (path.includes('/vinculo/')) return {};
+      return { status: 'ATIVA', chave: 'chave-teste', valor: { original: '100.00' }, pixCopiaECola: 'copia' };
+    },
+  });
+  assert.equal(r.status, 200);
+  assert.equal(saved.splitStatus, 'dividido-na-hora');
+  assert.equal(saved.splitCompanyCents, 8893);
+  assert.ok(calls.some(c => c[1].includes('/vinculo/split123')));
+  const cfg = JSON.parse(calls.find(c => c[1] === '/v2/gn/split/config')[2]);
+  assert.equal(cfg.split.repasses[0].valor, '88.93');
+  assert.equal(cfg.split.minhaParte.valor, '11.07');
+  assert.equal(cfg.split.divisaoTarifa, 'assumir_total');
+
+  let saved2 = null;
+  const r2 = await createCharge({ EFI_PIX_KEY: 'chave-teste' }, 'pedido-sem-pix', {
+    fsGet: async coll => coll === 'companyPrivate' ? null : order,
+    fsCommit: async writes => { saved2 = writes[0].fields; },
+    efiJson: async () => ({ status: 'ATIVA', chave: 'chave-teste', valor: { original: '100.00' }, pixCopiaECola: 'copia' }),
+  });
+  assert.equal(r2.status, 200);
+  assert.equal(saved2.splitStatus, 'falta-pix-loja');
 });

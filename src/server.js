@@ -375,6 +375,33 @@ function recordCharge(status, kind, stage) {
 }
 export function lastChargeDiagnostics() { return { ...lastChargeState }; }
 
+
+// Divisão Pix na hora (split Efí): só entre contas Efí. A loja cadastra
+// CPF/CNPJ + número da conta Efí dela; chave Pix de outro banco não entra
+// no split e recebe por repasse da plataforma. Repasse fixo = parte
+// líquida da loja (companyShareCents, já com 90% da taxa do Pix descontada
+// e entrega/cupom), divisaoTarifa assumir_total: a tarifa inteira sai da
+// parte da plataforma, que reteve também os 90% da loja — sobra exatamente
+// a comissão líquida (+ taxa do provedor configurada, se houver).
+export function splitCalculation(order) {
+  const total = Number(order?.totalCents || 0);
+  const company = Number(order?.companyShareCents);
+  const commission = Number(order?.commissionNetCents || 0);
+  const fee = Number(order?.paymentFeeCents ?? order?.providerFeeCents ?? 0);
+  const service = Number(order?.providerServiceFeeCents || 0);
+  if (!Number.isInteger(total) || total <= 0 || !Number.isInteger(company) || company <= 0 || company >= total) return null;
+  if (company + commission + fee + service !== total) return null;
+  return { companyCents: company, platformCents: total - company, commissionNetCents: commission, feeCents: fee };
+}
+export function efiFavorecido(priv) {
+  const doc = String(priv?.efiDocumento || '').replace(/\D/g, '');
+  const conta = String(priv?.efiConta || '').replace(/\D/g, '');
+  if (!/^\d{4,12}$/.test(conta)) return null;
+  if (/^\d{11}$/.test(doc)) return { cpf: doc, conta };
+  if (/^\d{14}$/.test(doc)) return { cnpj: doc, conta };
+  return null;
+}
+
 // ---------- Regras de negócio (mesmas do cloudflare-worker) ----------
 export async function createCharge(env, orderId, deps = {}) {
   const readOrder = deps.fsGet || ((coll, id) => fsGet(env, coll, id));
@@ -441,6 +468,45 @@ export async function createCharge(env, orderId, deps = {}) {
       const err = new Error('valor divergente'); err.chargeKind = 'amount_mismatch'; throw err;
     }
 
+    // Split na hora, se a loja tiver conta Efí cadastrada. Falha de split
+    // (ex.: escopo gn.split.write ainda não liberado) não bloqueia a venda:
+    // o pedido fica marcado para repasse e o QR sai do mesmo jeito.
+    stage = 'split';
+    let splitFields = {};
+    if (order.splitConfigId && order.splitStatus === 'dividido-na-hora') {
+      splitFields = { splitStatus: 'dividido-na-hora', splitConfigId: order.splitConfigId, splitCompanyCents: order.splitCompanyCents || 0 };
+    } else {
+      const priv = order.companyId ? await readOrder('companyPrivate', order.companyId).catch(() => null) : null;
+      const favorecido = efiFavorecido(priv);
+      const calc = splitCalculation(order);
+      if (!priv?.storePixKey && !favorecido) splitFields = { splitStatus: 'falta-pix-loja' };
+      else if (!favorecido || !calc) splitFields = { splitStatus: 'repasse-pix-loja' };
+      else {
+        try {
+          const cfg = await efi('/v2/gn/split/config', {
+            method: 'POST',
+            body: JSON.stringify({
+              descricao: 'Vendamigo pedido ' + orderId.slice(0, 6).toUpperCase(),
+              lancamento: { imediato: true },
+              split: {
+                divisaoTarifa: 'assumir_total',
+                minhaParte: { tipo: 'fixo', valor: centsToAmount(calc.platformCents) },
+                repasses: [{ tipo: 'fixo', valor: centsToAmount(calc.companyCents), favorecido }],
+              },
+            }),
+          });
+          const splitConfigId = String(cfg.id || '');
+          if (!splitConfigId) throw new Error('split sem id');
+          await efi('/v2/gn/split/cob/' + encodeURIComponent(txid) + '/vinculo/' + encodeURIComponent(splitConfigId), { method: 'PUT' });
+          splitFields = { splitStatus: 'dividido-na-hora', splitConfigId, splitCompanyCents: calc.companyCents, splitPlatformCents: calc.platformCents };
+        } catch (err) {
+          const { kind } = classifyChargeError(err, stage);
+          splitFields = { splitStatus: 'nao-dividido', splitErrorKind: kind };
+          console.error('split', kind);
+        }
+      }
+    }
+
     // A própria cobrança já traz pixCopiaECola; o endpoint de QR é só para
     // a imagem. Se ele falhar, o copia-e-cola ainda destrava o pagamento.
     stage = 'get_qr';
@@ -464,7 +530,7 @@ export async function createCharge(env, orderId, deps = {}) {
     const fields = {
       paymentStatus: 'aguardando-pagamento', paymentChargeId: txid,
       paymentQrCode: qrImage, paymentCopyPaste: copyPaste,
-      paymentExpiresAt: expiresAt, paymentUpdatedAt: new Date(), updatedAt: new Date(),
+      paymentExpiresAt: expiresAt, paymentUpdatedAt: new Date(), updatedAt: new Date(), ...splitFields,
     };
     await commit([
       { coll: 'orders', id: orderId, fields },
@@ -558,6 +624,15 @@ async function markPaid(env, txid) {
     if (order.status === 'novo') {
       const shares = await fsQueryEquals(env, 'commissionShares', 'orderId', order.id);
       for (const s of shares) writes.push({ coll: 'commissionShares', id: s.id, fields: { payoutStatus: 'pendente', dueAt: new Date(now.getTime() + 48 * 3600 * 1000), payoutStartedAt: now, updatedAt: now } });
+    }
+  }
+  // Baixa de estoque no pagamento confirmado, sem duplicar (stockApplied).
+  if (!order.stockApplied) {
+    fields.stockApplied = true;
+    for (const item of (order.items || []).filter(i => i.productId)) {
+      const prod = await fsGet(env, 'products', item.productId).catch(() => null);
+      if (prod && Number.isInteger(prod.stockQty))
+        writes.push({ coll: 'products', id: item.productId, fields: { stockQty: Math.max(0, prod.stockQty - Number(item.qty || 0)), updatedAt: now } });
     }
   }
   writes.push({ coll: 'orders', id: order.id, fields }, { coll: 'orderTracking', id: order.id, fields });
