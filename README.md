@@ -8,14 +8,18 @@ reaproveitando a mesma lógica de negócio. Node puro, **sem dependências**,
 ## Rotas
 
 - `GET /health` — `{ ok, env, paymentsEnabled, config }`, sempre responde.
-  `config` é diagnóstico seguro das chaves cadastradas, **só booleanos**
-  (sem valor, trecho, id ou e-mail): presença das variáveis, URL pública
+  `config` é diagnóstico seguro das chaves cadastradas (sem valor,
+  trecho, id ou e-mail): presença das variáveis, URL pública
   válida, conta de serviço do Firebase parseável/do projeto certo e troca
   de token OAuth do Google aceita (cache, sem ler dados), e
   `cert.pem`/`key.pem` parseáveis, combinando entre si e certificado
   dentro da validade, e `efiToken`: tenta obter o token OAuth da Efí no
-  ambiente configurado (mTLS, timeout curto, cache), só sim/não — não cria
-  cobrança, não cadastra webhook e não movimenta dinheiro.
+  ambiente configurado (mTLS, timeout curto, cache), só sim/não, mais
+  `efiTokenStatus` (código HTTP, ou 0 sem resposta) e
+  `efiTokenErrorKind` (categoria genérica como `unauthorized`, `forbidden`,
+  `bad_request`, `network`, `tls`, `timeout` ou `unknown`), sem corpo nem
+  mensagem da Efí — não cria cobrança, não cadastra webhook e não
+  movimenta dinheiro.
 - `POST /charges` `{ orderId }` — valida pedido/valor no Firestore, cria a
   cobrança imediata na Efí (txid determinístico por pedido), grava QR e
   copia-e-cola em `orders` + `orderTracking`.
@@ -39,7 +43,7 @@ reaproveitando a mesma lógica de negócio. Node puro, **sem dependências**,
 bloco PEM** — o `cert.pem` pode vir com a cadeia junto, mas para a Efí vale o
 certificado folha. O agente é criado sob demanda, só quando uma chamada à
 Efí acontece. Com pagamentos desligados, o `/health` só lê os arquivos
-para o diagnóstico booleano (parse/validade/combinação) e para o teste
+para o diagnóstico (parse/validade/combinação) e para o teste
 de token OAuth (`efiToken`), sem criar cobrança.
 
 ## Configuração (painel do Render, nada no código)

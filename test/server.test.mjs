@@ -64,6 +64,7 @@ test('desligado por padrão: health ok, resto 503', async () => {
         webhookSecret: false, adminToken: false, publicBaseUrl: false,
         firebaseServiceAccount: false, firebaseToken: false,
         efiCert: false, efiKey: false, efiCertKeyMatch: false, efiCertValidNow: false, efiToken: false,
+        efiTokenStatus: 0, efiTokenErrorKind: 'not_checked',
       },
     });
     const c = await fetch(base + '/charges', { method: 'POST', body: '{"orderId":"x"}' });
@@ -142,15 +143,37 @@ test('diagnóstico das chaves: só booleanos, sem expor valor', async () => {
       webhookSecret: true, adminToken: true, publicBaseUrl: true,
       firebaseServiceAccount: true, firebaseToken: true,
       efiCert: false, efiKey: true, efiCertKeyMatch: false, efiCertValidNow: false, efiToken: false,
+      efiTokenStatus: 0, efiTokenErrorKind: 'not_checked',
     });
     assert.equal(JSON.stringify(ok).includes('falso'), false);
     // efiToken: só sim/não, sem token nem segredo no resultado.
     const efiOk = await configDiagnostics(env, { googleTokenCheck: async () => 'token-falso', efiTokenCheck: async () => 'token-efi-falso' });
     assert.equal(efiOk.efiToken, true);
     assert.equal(JSON.stringify(efiOk).includes('falso'), false);
-    const efiFail = await configDiagnostics(env, { googleTokenCheck: async () => 'token-falso', efiTokenCheck: async () => { throw new Error('efi auth 401'); } });
+    assert.equal(efiOk.efiTokenStatus, 200);
+    assert.equal(efiOk.efiTokenErrorKind, 'none');
+    const authError = new Error('corpo-secreto-falso');
+    authError.status = 401;
+    const efiFail = await configDiagnostics(env, { googleTokenCheck: async () => 'token-falso', efiTokenCheck: async () => { throw authError; } });
     assert.equal(efiFail.efiToken, false);
-    assert.equal(JSON.stringify(efiFail).includes('401'), false);
+    assert.equal(efiFail.efiTokenStatus, 401);
+    assert.equal(efiFail.efiTokenErrorKind, 'unauthorized');
+    assert.equal(JSON.stringify(efiFail).includes('secreto'), false);
+    for (const [status, kind] of [[400, 'bad_request'], [403, 'forbidden'], [429, 'rate_limited'], [503, 'server_error']]) {
+      const err = new Error('detalhe-falso');
+      err.status = status;
+      const diag = await configDiagnostics(env, { googleTokenCheck: async () => 'token-falso', efiTokenCheck: async () => { throw err; } });
+      assert.equal(diag.efiTokenStatus, status);
+      assert.equal(diag.efiTokenErrorKind, kind);
+      assert.equal(JSON.stringify(diag).includes('detalhe'), false);
+    }
+    for (const [code, kind] of [['CERT_HAS_EXPIRED', 'tls'], ['ECONNRESET', 'network'], ['ETIMEDOUT', 'timeout']]) {
+      const err = new Error('detalhe-falso');
+      err.code = code;
+      const diag = await configDiagnostics(env, { googleTokenCheck: async () => 'token-falso', efiTokenCheck: async () => { throw err; } });
+      assert.equal(diag.efiTokenStatus, 0);
+      assert.equal(diag.efiTokenErrorKind, kind);
+    }
     const revoked = await configDiagnostics(env, { googleTokenCheck: async () => { throw new Error('revogada'); } });
     assert.equal(revoked.firebaseServiceAccount, true);
     assert.equal(revoked.firebaseToken, false);

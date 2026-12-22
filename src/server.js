@@ -167,14 +167,32 @@ async function fsCommit(env, writes) {
   });
 }
 
-// ---------- Diagnóstico seguro das chaves (só booleanos) ----------
+// ---------- Diagnóstico seguro das chaves ----------
 // Nunca devolve valor, trecho, id ou e-mail: só sim/não por item, para dar
 // para conferir o cadastro no Render sem expor segredo e sem mexer em
 // dinheiro. efiToken tenta obter o token OAuth da Efí no ambiente
 // configurado (POST /oauth/token com mTLS): não cria cobrança, não cadastra
 // webhook e não movimenta dinheiro; só diz se a Efí aceitou as credenciais
-// nesse ambiente. Resultado fica em cache curto para o /health não bater
-// na Efí a cada leitura.
+// nesse ambiente. efiTokenStatus/efiTokenErrorKind trazem apenas o código
+// HTTP e uma categoria genérica do erro, sem corpo da resposta nem mensagem
+// da Efí. Resultado fica em cache curto para o /health não bater na Efí a
+// cada leitura.
+export function classifyEfiTokenError(err) {
+  const status = Number.isInteger(err?.status) ? err.status : 0;
+  if (status === 400) return { status, kind: 'bad_request' };
+  if (status === 401) return { status, kind: 'unauthorized' };
+  if (status === 403) return { status, kind: 'forbidden' };
+  if (status === 404) return { status, kind: 'not_found' };
+  if (status === 429) return { status, kind: 'rate_limited' };
+  if (status >= 500 && status <= 599) return { status, kind: 'server_error' };
+  if (status > 0) return { status, kind: 'http_error' };
+  const code = String(err?.code || '');
+  if (/CERT|TLS|SSL|UNABLE_TO_VERIFY|DEPTH_ZERO|SELF_SIGNED/.test(code)) return { status: 0, kind: 'tls' };
+  if (code === 'ETIMEDOUT' || /timeout/i.test(String(err?.message || ''))) return { status: 0, kind: 'timeout' };
+  if (['ECONNRESET', 'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EPIPE', 'ENETUNREACH', 'EHOSTUNREACH'].includes(code))
+    return { status: 0, kind: 'network' };
+  return { status: 0, kind: 'unknown' };
+}
 let diagEfiTokenCache = { value: null, exp: 0 };
 export async function configDiagnostics(env = process.env, deps = {}) {
   const out = {
@@ -191,6 +209,8 @@ export async function configDiagnostics(env = process.env, deps = {}) {
     efiCertKeyMatch: false,
     efiCertValidNow: false,
     efiToken: false,
+    efiTokenStatus: 0,
+    efiTokenErrorKind: 'not_checked',
   };
   try {
     const u = new URL(env.PUBLIC_BASE_URL || '');
@@ -218,12 +238,29 @@ export async function configDiagnostics(env = process.env, deps = {}) {
   try { out.efiCertKeyMatch = !!(cert && key && cert.checkPrivateKey(key)); } catch { out.efiCertKeyMatch = false; }
   if (out.efiClientId && out.efiClientSecret && (deps.efiTokenCheck || (out.efiCert && out.efiKey && out.efiCertKeyMatch))) {
     if (deps.efiTokenCheck) {
-      try { out.efiToken = !!(await deps.efiTokenCheck()); } catch { out.efiToken = false; }
+      try {
+        out.efiToken = !!(await deps.efiTokenCheck());
+        out.efiTokenStatus = out.efiToken ? 200 : 0;
+        out.efiTokenErrorKind = out.efiToken ? 'none' : 'unknown';
+      } catch (err) {
+        out.efiToken = false;
+        ({ status: out.efiTokenStatus, kind: out.efiTokenErrorKind } = classifyEfiTokenError(err));
+      }
     } else if (diagEfiTokenCache.value !== null && diagEfiTokenCache.exp > Date.now()) {
-      out.efiToken = diagEfiTokenCache.value;
+      ({ efiToken: out.efiToken, efiTokenStatus: out.efiTokenStatus, efiTokenErrorKind: out.efiTokenErrorKind } = diagEfiTokenCache.value);
     } else {
-      try { out.efiToken = !!(await efiToken(env, 8000)); } catch { out.efiToken = false; }
-      diagEfiTokenCache = { value: out.efiToken, exp: Date.now() + (out.efiToken ? 5 * 60 * 1000 : 60 * 1000) };
+      try {
+        out.efiToken = !!(await efiToken(env, 8000));
+        out.efiTokenStatus = out.efiToken ? 200 : 0;
+        out.efiTokenErrorKind = out.efiToken ? 'none' : 'unknown';
+      } catch (err) {
+        out.efiToken = false;
+        ({ status: out.efiTokenStatus, kind: out.efiTokenErrorKind } = classifyEfiTokenError(err));
+      }
+      diagEfiTokenCache = {
+        value: { efiToken: out.efiToken, efiTokenStatus: out.efiTokenStatus, efiTokenErrorKind: out.efiTokenErrorKind },
+        exp: Date.now() + (out.efiToken ? 5 * 60 * 1000 : 60 * 1000),
+      };
     }
   }
   return out;
@@ -261,7 +298,11 @@ function efiRequest(env, path, init = {}) {
       });
     });
     req.on('error', reject);
-    req.setTimeout(init.timeoutMs || 30000, () => req.destroy(new Error('efi timeout')));
+    req.setTimeout(init.timeoutMs || 30000, () => {
+      const err = new Error('efi timeout');
+      err.code = 'ETIMEDOUT';
+      req.destroy(err);
+    });
     if (body) req.write(body);
     req.end();
   });
@@ -275,7 +316,11 @@ async function efiToken(env, timeoutMs) {
     headers: { authorization: 'Basic ' + basic, 'content-type': 'application/json' },
     body: JSON.stringify({ grant_type: 'client_credentials' }),
   });
-  if (!res.ok || !res.data.access_token) throw new Error('efi auth ' + res.status);
+  if (!res.ok || !res.data.access_token) {
+    const err = new Error('efi auth');
+    err.status = res.status;
+    throw err;
+  }
   efiTokenCache = { token: res.data.access_token, exp: Date.now() + (res.data.expires_in || 3600) * 1000 };
   return res.data.access_token;
 }
