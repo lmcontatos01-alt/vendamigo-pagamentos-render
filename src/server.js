@@ -170,8 +170,12 @@ async function fsCommit(env, writes) {
 // ---------- Diagnóstico seguro das chaves (só booleanos) ----------
 // Nunca devolve valor, trecho, id ou e-mail: só sim/não por item, para dar
 // para conferir o cadastro no Render sem expor segredo e sem mexer em
-// dinheiro. Não prova que a Efí aceita as credenciais (ambiente de
-// produção x homologação só se resolve no acerto do ambiente/teste).
+// dinheiro. efiToken tenta obter o token OAuth da Efí no ambiente
+// configurado (POST /oauth/token com mTLS): não cria cobrança, não cadastra
+// webhook e não movimenta dinheiro; só diz se a Efí aceitou as credenciais
+// nesse ambiente. Resultado fica em cache curto para o /health não bater
+// na Efí a cada leitura.
+let diagEfiTokenCache = { value: null, exp: 0 };
 export async function configDiagnostics(env = process.env, deps = {}) {
   const out = {
     efiClientId: present(env.EFI_CLIENT_ID),
@@ -186,6 +190,7 @@ export async function configDiagnostics(env = process.env, deps = {}) {
     efiKey: false,
     efiCertKeyMatch: false,
     efiCertValidNow: false,
+    efiToken: false,
   };
   try {
     const u = new URL(env.PUBLIC_BASE_URL || '');
@@ -211,6 +216,16 @@ export async function configDiagnostics(env = process.env, deps = {}) {
     out.efiKey = true;
   } catch { /* segue falso */ }
   try { out.efiCertKeyMatch = !!(cert && key && cert.checkPrivateKey(key)); } catch { out.efiCertKeyMatch = false; }
+  if (out.efiClientId && out.efiClientSecret && (deps.efiTokenCheck || (out.efiCert && out.efiKey && out.efiCertKeyMatch))) {
+    if (deps.efiTokenCheck) {
+      try { out.efiToken = !!(await deps.efiTokenCheck()); } catch { out.efiToken = false; }
+    } else if (diagEfiTokenCache.value !== null && diagEfiTokenCache.exp > Date.now()) {
+      out.efiToken = diagEfiTokenCache.value;
+    } else {
+      try { out.efiToken = !!(await efiToken(env, 8000)); } catch { out.efiToken = false; }
+      diagEfiTokenCache = { value: out.efiToken, exp: Date.now() + (out.efiToken ? 5 * 60 * 1000 : 60 * 1000) };
+    }
+  }
   return out;
 }
 
@@ -246,21 +261,21 @@ function efiRequest(env, path, init = {}) {
       });
     });
     req.on('error', reject);
-    req.setTimeout(30000, () => req.destroy(new Error('efi timeout')));
+    req.setTimeout(init.timeoutMs || 30000, () => req.destroy(new Error('efi timeout')));
     if (body) req.write(body);
     req.end();
   });
 }
 let efiTokenCache = { token: '', exp: 0 };
-async function efiToken(env) {
+async function efiToken(env, timeoutMs) {
   if (efiTokenCache.token && efiTokenCache.exp > Date.now() + 60000) return efiTokenCache.token;
   const basic = Buffer.from(env.EFI_CLIENT_ID + ':' + env.EFI_CLIENT_SECRET).toString('base64');
   const res = await efiRequest(env, '/oauth/token', {
-    method: 'POST',
+    method: 'POST', timeoutMs,
     headers: { authorization: 'Basic ' + basic, 'content-type': 'application/json' },
     body: JSON.stringify({ grant_type: 'client_credentials' }),
   });
-  if (!res.ok) throw new Error('efi auth ' + res.status);
+  if (!res.ok || !res.data.access_token) throw new Error('efi auth ' + res.status);
   efiTokenCache = { token: res.data.access_token, exp: Date.now() + (res.data.expires_in || 3600) * 1000 };
   return res.data.access_token;
 }

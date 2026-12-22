@@ -63,7 +63,7 @@ test('desligado por padrão: health ok, resto 503', async () => {
         efiClientId: false, efiClientSecret: false, efiPixKey: false,
         webhookSecret: false, adminToken: false, publicBaseUrl: false,
         firebaseServiceAccount: false, firebaseToken: false,
-        efiCert: false, efiKey: false, efiCertKeyMatch: false, efiCertValidNow: false,
+        efiCert: false, efiKey: false, efiCertKeyMatch: false, efiCertValidNow: false, efiToken: false,
       },
     });
     const c = await fetch(base + '/charges', { method: 'POST', body: '{"orderId":"x"}' });
@@ -141,9 +141,16 @@ test('diagnóstico das chaves: só booleanos, sem expor valor', async () => {
       efiClientId: true, efiClientSecret: true, efiPixKey: true,
       webhookSecret: true, adminToken: true, publicBaseUrl: true,
       firebaseServiceAccount: true, firebaseToken: true,
-      efiCert: false, efiKey: true, efiCertKeyMatch: false, efiCertValidNow: false,
+      efiCert: false, efiKey: true, efiCertKeyMatch: false, efiCertValidNow: false, efiToken: false,
     });
     assert.equal(JSON.stringify(ok).includes('falso'), false);
+    // efiToken: só sim/não, sem token nem segredo no resultado.
+    const efiOk = await configDiagnostics(env, { googleTokenCheck: async () => 'token-falso', efiTokenCheck: async () => 'token-efi-falso' });
+    assert.equal(efiOk.efiToken, true);
+    assert.equal(JSON.stringify(efiOk).includes('falso'), false);
+    const efiFail = await configDiagnostics(env, { googleTokenCheck: async () => 'token-falso', efiTokenCheck: async () => { throw new Error('efi auth 401'); } });
+    assert.equal(efiFail.efiToken, false);
+    assert.equal(JSON.stringify(efiFail).includes('401'), false);
     const revoked = await configDiagnostics(env, { googleTokenCheck: async () => { throw new Error('revogada'); } });
     assert.equal(revoked.firebaseServiceAccount, true);
     assert.equal(revoked.firebaseToken, false);
