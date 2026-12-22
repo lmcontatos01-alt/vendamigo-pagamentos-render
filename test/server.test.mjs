@@ -152,5 +152,31 @@ test('diagnóstico das chaves: só booleanos, sem expor valor', async () => {
       { googleTokenCheck: async () => 'token-falso' });
     assert.equal(wrongProject.firebaseServiceAccount, false);
     assert.equal(wrongProject.firebaseToken, false);
+    // Nome da variável digitado errado no painel: JSON válido em outra
+    // variável é reconhecido, sem expor nome nem valor.
+    const { FIREBASE_SERVICE_ACCOUNT_JSON: _omit, ...envSemNomeCerto } = env;
+    const misnamed = await configDiagnostics(
+      { ...envSemNomeCerto, FIREBASE_SERVICE_ACOUNT_JSON: JSON.stringify(sa) },
+      { googleTokenCheck: async () => 'token-falso' });
+    assert.equal(misnamed.firebaseServiceAccount, true);
+    assert.equal(misnamed.firebaseToken, true);
+    assert.equal(JSON.stringify(misnamed).includes('falso'), false);
+    // Valor inválido no nome certo, JSON válido em outra variável: reconhece.
+    const invalidDirect = await configDiagnostics(
+      { ...env, FIREBASE_SERVICE_ACCOUNT_JSON: 'FIREBASE_SERVICE_ACCOUNT_JSON', OUTRA_VARIAVEL: JSON.stringify(sa) },
+      { googleTokenCheck: async () => 'token-falso' });
+    assert.equal(invalidDirect.firebaseServiceAccount, true);
+    // Outro projeto em outra variável continua recusado.
+    const wrongProjectOtherVar = await configDiagnostics(
+      { ...envSemNomeCerto, OUTRA_VARIAVEL: JSON.stringify({ ...sa, project_id: 'outro' }) },
+      { googleTokenCheck: async () => 'token-falso' });
+    assert.equal(wrongProjectOtherVar.firebaseServiceAccount, false);
+    assert.equal(wrongProjectOtherVar.firebaseToken, false);
+    // Valor inválido em qualquer variável: recusado.
+    const invalid = await configDiagnostics(
+      { ...envSemNomeCerto, OUTRA_VARIAVEL: '{nao-e-json' },
+      { googleTokenCheck: async () => 'token-falso' });
+    assert.equal(invalid.firebaseServiceAccount, false);
+    assert.equal(invalid.firebaseToken, false);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

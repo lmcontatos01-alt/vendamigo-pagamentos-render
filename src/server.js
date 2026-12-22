@@ -77,10 +77,40 @@ export function fromFsValue(v) {
 const docToObject = doc => doc ? Object.fromEntries(Object.entries(doc.fields || {}).map(([k, v]) => [k, fromFsValue(v)])) : null;
 const b64url = input => Buffer.from(input).toString('base64url');
 
+// Conta de serviço do Firebase: aceita o nome certo da variável e, se ele
+// não parsear (ex.: nome digitado errado no painel), procura nas outras
+// variáveis um JSON de conta de serviço válido DESTE projeto. Nunca aceita
+// outro projeto e nunca expõe nome/valor/id/e-mail: diagnóstico é só sim/não.
+const present = v => typeof v === 'string' && v.trim().length > 0;
+function parseServiceAccountValue(value, project) {
+  try {
+    const sa = JSON.parse(value || '');
+    if (!sa || sa.type !== 'service_account' || sa.project_id !== project) return null;
+    if (!present(sa.client_email) || !sa.client_email.endsWith('.iam.gserviceaccount.com')) return null;
+    if (!present(sa.private_key_id) || !present(sa.private_key)) return null;
+    crypto.createPrivateKey(sa.private_key); // lança se a chave não parsear
+    return sa;
+  } catch { return null; }
+}
+function parseServiceAccount(env) {
+  const project = env.FIREBASE_PROJECT_ID || 'agua-e-gas-pedidos';
+  const direct = parseServiceAccountValue(env.FIREBASE_SERVICE_ACCOUNT_JSON, project);
+  if (direct) return direct;
+  for (const value of Object.values(env)) {
+    if (typeof value !== 'string') continue;
+    const text = value.trim();
+    if (!text.startsWith('{') || !text.includes('service_account')) continue;
+    const sa = parseServiceAccountValue(text, project);
+    if (sa) return sa;
+  }
+  return null;
+}
+
 let googleTokenCache = { token: '', exp: 0 };
 async function googleAccessToken(env) {
   if (googleTokenCache.token && googleTokenCache.exp > Date.now() + 60000) return googleTokenCache.token;
-  const sa = JSON.parse(env.FIREBASE_SERVICE_ACCOUNT_JSON);
+  const sa = parseServiceAccount(env);
+  if (!sa) throw new Error('conta de servico do Firebase invalida');
   const now = Math.floor(Date.now() / 1000);
   const header = b64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
   const claims = b64url(JSON.stringify({
@@ -142,18 +172,6 @@ async function fsCommit(env, writes) {
 // para conferir o cadastro no Render sem expor segredo e sem mexer em
 // dinheiro. Não prova que a Efí aceita as credenciais (ambiente de
 // produção x homologação só se resolve no acerto do ambiente/teste).
-const present = v => typeof v === 'string' && v.trim().length > 0;
-function parseServiceAccount(env) {
-  try {
-    const sa = JSON.parse(env.FIREBASE_SERVICE_ACCOUNT_JSON || '');
-    const project = env.FIREBASE_PROJECT_ID || 'agua-e-gas-pedidos';
-    if (!sa || sa.type !== 'service_account' || sa.project_id !== project) return null;
-    if (!present(sa.client_email) || !sa.client_email.endsWith('.iam.gserviceaccount.com')) return null;
-    if (!present(sa.private_key_id) || !present(sa.private_key)) return null;
-    crypto.createPrivateKey(sa.private_key); // lança se a chave não parsear
-    return sa;
-  } catch { return null; }
-}
 export async function configDiagnostics(env = process.env, deps = {}) {
   const out = {
     efiClientId: present(env.EFI_CLIENT_ID),
