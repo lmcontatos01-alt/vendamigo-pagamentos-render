@@ -1,8 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   createServer, centsToAmount, amountToCents, txidForOrder,
   timingSafeEqual, toFsValue, fromFsValue, firstPemBlock, webhookHmac,
+  configDiagnostics,
 } from '../src/server.js';
 
 async function withServer(env, deps, fn) {
@@ -48,10 +53,19 @@ test('webhookHmac é estável e depende do segredo', () => {
   assert.notEqual(webhookHmac('segredo-teste'), webhookHmac('outro'));
 });
 test('desligado por padrão: health ok, resto 503', async () => {
-  await withServer({}, {}, async base => {
+  const env = { EFI_CERT_PATH: '/nao-existe/cert.pem', EFI_KEY_PATH: '/nao-existe/key.pem' };
+  await withServer(env, {}, async base => {
     const h = await fetch(base + '/health');
     assert.equal(h.status, 200);
-    assert.deepEqual(await h.json(), { ok: true, env: 'homologacao', paymentsEnabled: false });
+    assert.deepEqual(await h.json(), {
+      ok: true, env: 'homologacao', paymentsEnabled: false,
+      config: {
+        efiClientId: false, efiClientSecret: false, efiPixKey: false,
+        webhookSecret: false, adminToken: false, publicBaseUrl: false,
+        firebaseServiceAccount: false, firebaseToken: false,
+        efiCert: false, efiKey: false, efiCertKeyMatch: false, efiCertValidNow: false,
+      },
+    });
     const c = await fetch(base + '/charges', { method: 'POST', body: '{"orderId":"x"}' });
     assert.equal(c.status, 503);
     const s = await fetch(base + '/status?orderId=x');
@@ -100,4 +114,43 @@ test('ligado: charges/status/webhook/admin com deps falsas', async () => {
   });
   assert.deepEqual(seen.charges, ['pedido1']);
   assert.deepEqual(seen.status, ['pedido1']);
+});
+test('diagnóstico das chaves: só booleanos, sem expor valor', async () => {
+  const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const pem = privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vendamigo-diag-'));
+  const keyPath = path.join(dir, 'key.pem');
+  const certPath = path.join(dir, 'cert.pem');
+  fs.writeFileSync(keyPath, pem);
+  fs.writeFileSync(certPath, '-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n');
+  const sa = {
+    type: 'service_account', project_id: 'agua-e-gas-pedidos',
+    private_key_id: 'id-falso', private_key: pem,
+    client_email: 'teste@agua-e-gas-pedidos.iam.gserviceaccount.com',
+  };
+  const env = {
+    EFI_CLIENT_ID: 'id-falso', EFI_CLIENT_SECRET: 'segredo-falso',
+    EFI_PIX_KEY: 'chave-falsa', WEBHOOK_SECRET: 'w-falso', ADMIN_TOKEN: 'a-falso',
+    PUBLIC_BASE_URL: 'https://exemplo.onrender.com',
+    FIREBASE_SERVICE_ACCOUNT_JSON: JSON.stringify(sa),
+    EFI_CERT_PATH: certPath, EFI_KEY_PATH: keyPath,
+  };
+  try {
+    const ok = await configDiagnostics(env, { googleTokenCheck: async () => 'token-falso' });
+    assert.deepEqual(ok, {
+      efiClientId: true, efiClientSecret: true, efiPixKey: true,
+      webhookSecret: true, adminToken: true, publicBaseUrl: true,
+      firebaseServiceAccount: true, firebaseToken: true,
+      efiCert: false, efiKey: true, efiCertKeyMatch: false, efiCertValidNow: false,
+    });
+    assert.equal(JSON.stringify(ok).includes('falso'), false);
+    const revoked = await configDiagnostics(env, { googleTokenCheck: async () => { throw new Error('revogada'); } });
+    assert.equal(revoked.firebaseServiceAccount, true);
+    assert.equal(revoked.firebaseToken, false);
+    const wrongProject = await configDiagnostics(
+      { ...env, FIREBASE_SERVICE_ACCOUNT_JSON: JSON.stringify({ ...sa, project_id: 'outro' }) },
+      { googleTokenCheck: async () => 'token-falso' });
+    assert.equal(wrongProject.firebaseServiceAccount, false);
+    assert.equal(wrongProject.firebaseToken, false);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

@@ -93,9 +93,11 @@ async function googleAccessToken(env) {
   const res = await fetch('https://oauth2.googleapis.com/token', {
     method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion }),
+    signal: AbortSignal.timeout(5000),
   });
   if (!res.ok) throw new Error('google auth ' + res.status);
   const data = await res.json();
+  if (!data.access_token) throw new Error('google auth sem token');
   googleTokenCache = { token: data.access_token, exp: Date.now() + (data.expires_in || 3600) * 1000 };
   return data.access_token;
 }
@@ -133,6 +135,65 @@ async function fsCommit(env, writes) {
       })),
     }),
   });
+}
+
+// ---------- Diagnóstico seguro das chaves (só booleanos) ----------
+// Nunca devolve valor, trecho, id ou e-mail: só sim/não por item, para dar
+// para conferir o cadastro no Render sem expor segredo e sem mexer em
+// dinheiro. Não prova que a Efí aceita as credenciais (ambiente de
+// produção x homologação só se resolve no acerto do ambiente/teste).
+const present = v => typeof v === 'string' && v.trim().length > 0;
+function parseServiceAccount(env) {
+  try {
+    const sa = JSON.parse(env.FIREBASE_SERVICE_ACCOUNT_JSON || '');
+    const project = env.FIREBASE_PROJECT_ID || 'agua-e-gas-pedidos';
+    if (!sa || sa.type !== 'service_account' || sa.project_id !== project) return null;
+    if (!present(sa.client_email) || !sa.client_email.endsWith('.iam.gserviceaccount.com')) return null;
+    if (!present(sa.private_key_id) || !present(sa.private_key)) return null;
+    crypto.createPrivateKey(sa.private_key); // lança se a chave não parsear
+    return sa;
+  } catch { return null; }
+}
+export async function configDiagnostics(env = process.env, deps = {}) {
+  const out = {
+    efiClientId: present(env.EFI_CLIENT_ID),
+    efiClientSecret: present(env.EFI_CLIENT_SECRET),
+    efiPixKey: present(env.EFI_PIX_KEY) && !/\s/.test(env.EFI_PIX_KEY.trim()),
+    webhookSecret: present(env.WEBHOOK_SECRET),
+    adminToken: present(env.ADMIN_TOKEN),
+    publicBaseUrl: false,
+    firebaseServiceAccount: false,
+    firebaseToken: false,
+    efiCert: false,
+    efiKey: false,
+    efiCertKeyMatch: false,
+    efiCertValidNow: false,
+  };
+  try {
+    const u = new URL(env.PUBLIC_BASE_URL || '');
+    out.publicBaseUrl = u.protocol === 'https:' && !!u.hostname;
+  } catch { /* segue falso */ }
+  const sa = parseServiceAccount(env);
+  out.firebaseServiceAccount = !!sa;
+  if (sa) {
+    try {
+      const token = deps.googleTokenCheck ? await deps.googleTokenCheck() : await googleAccessToken(env);
+      out.firebaseToken = !!token;
+    } catch { out.firebaseToken = false; }
+  }
+  let cert = null, key = null;
+  try {
+    cert = new crypto.X509Certificate(firstPemBlock(fs.readFileSync(env.EFI_CERT_PATH || '/etc/secrets/cert.pem', 'utf8')));
+    out.efiCert = true;
+    const now = Date.now();
+    out.efiCertValidNow = Date.parse(cert.validFrom) <= now && now <= Date.parse(cert.validTo);
+  } catch { /* segue falso */ }
+  try {
+    key = crypto.createPrivateKey(firstPemBlock(fs.readFileSync(env.EFI_KEY_PATH || '/etc/secrets/key.pem', 'utf8')));
+    out.efiKey = true;
+  } catch { /* segue falso */ }
+  try { out.efiCertKeyMatch = !!(cert && key && cert.checkPrivateKey(key)); } catch { out.efiCertKeyMatch = false; }
+  return out;
 }
 
 // ---------- Efí (mTLS de saída com https.Agent) ----------
@@ -329,8 +390,10 @@ export function createHandler(env = process.env, deps = {}) {
     const url = new URL(req.url || '/', 'http://localhost');
     try {
       if (req.method === 'OPTIONS') { res.writeHead(204, corsHeaders(req)); res.end(); return; }
-      if (url.pathname === '/health')
-        return sendJson(req, res, 200, { ok: true, env: env.EFI_ENV || 'homologacao', paymentsEnabled: env.PAYMENTS_ENABLED === 'true' });
+      if (url.pathname === '/health') {
+        const config = deps.configDiagnostics ? await deps.configDiagnostics() : await configDiagnostics(env, deps);
+        return sendJson(req, res, 200, { ok: true, env: env.EFI_ENV || 'homologacao', paymentsEnabled: env.PAYMENTS_ENABLED === 'true', config });
+      }
       if (env.PAYMENTS_ENABLED !== 'true') return sendJson(req, res, 503, { error: 'pagamentos desligados' });
 
       if (req.method === 'POST' && url.pathname === '/charges') {

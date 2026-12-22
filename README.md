@@ -7,7 +7,13 @@ reaproveitando a mesma lógica de negócio. Node puro, **sem dependências**,
 
 ## Rotas
 
-- `GET /health` — `{ ok, env, paymentsEnabled }`, sempre responde.
+- `GET /health` — `{ ok, env, paymentsEnabled, config }`, sempre responde.
+  `config` é diagnóstico seguro das chaves cadastradas, **só booleanos**
+  (sem valor, trecho, id ou e-mail): presença das variáveis, URL pública
+  válida, conta de serviço do Firebase parseável/do projeto certo e troca
+  de token OAuth do Google aceita (cache, sem ler dados), e
+  `cert.pem`/`key.pem` parseáveis, combinando entre si e certificado
+  dentro da validade. Não prova que a Efí aceita as credenciais.
 - `POST /charges` `{ orderId }` — valida pedido/valor no Firestore, cria a
   cobrança imediata na Efí (txid determinístico por pedido), grava QR e
   copia-e-cola em `orders` + `orderTracking`.
@@ -30,7 +36,8 @@ reaproveitando a mesma lógica de negócio. Node puro, **sem dependências**,
 `EFI_CERT_PATH`/`EFI_KEY_PATH`). De cada arquivo é extraído **só o primeiro
 bloco PEM** — o `cert.pem` pode vir com a cadeia junto, mas para a Efí vale o
 certificado folha. O agente é criado sob demanda, só quando uma chamada à
-Efí acontece (com pagamentos desligados, nenhum arquivo é lido).
+Efí acontece. Com pagamentos desligados, o `/health` só lê os arquivos
+para o diagnóstico booleano (parse/validade/combinação), sem chamar a Efí.
 
 ## Configuração (painel do Render, nada no código)
 
