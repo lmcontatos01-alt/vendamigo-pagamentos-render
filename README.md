@@ -18,22 +18,34 @@ reaproveitando a mesma lógica de negócio. Node puro, **sem dependências**,
   `efiTokenStatus` (código HTTP, ou 0 sem resposta) e
   `efiTokenErrorKind` (categoria genérica como `unauthorized`, `forbidden`,
   `bad_request`, `network`, `tls`, `timeout` ou `unknown`), sem corpo nem
-  mensagem da Efí — não cria cobrança, não cadastra webhook e não
-  movimenta dinheiro.
+  mensagem da Efí, e `webhookRegistered`/`webhookErrorKind` (só sim/não e
+  categoria genérica, sem URL, HMAC, chave Pix ou token) — o diagnóstico
+  não cria cobrança nem movimenta dinheiro.
 - `POST /charges` `{ orderId }` — valida pedido/valor no Firestore, cria a
   cobrança imediata na Efí (txid determinístico por pedido), grava QR e
   copia-e-cola em `orders` + `orderTracking`.
 - `GET /status?orderId=...` — `paymentStatus`, copia-e-cola (se aguardando)
-  e expiração, lidos de `orderTracking`/`orders`.
+  e expiração. Aguardando pagamento, **reconsulta a cobrança na Efí** antes
+  de responder (não depende só do webhook, pois o Render gratuito dorme):
+  só marca pago com `CONCLUIDA` + chave + valor exatos, liberando digital e
+  fila de 48h pelas regras existentes; cobrança removida/expirada vira
+  `expirado`; falha temporária da Efí devolve o estado atual.
 - `POST /webhook?hmac=...&ignorar=` — a Efí acrescenta `/pix` ao fim da URL
   cadastrada; com `&ignorar=` o sufixo vira valor do parâmetro e a rota segue
   `/webhook`. O `hmac` é `HMAC-SHA256(WEBHOOK_SECRET, "vendamigo-webhook")`
   em hex, conferido em tempo constante. Antes de marcar pago, **reconsulta a
   cobrança na Efí** e só aceita `CONCLUIDA` com chave e valor exatos; libera
   digital e fila de 48h como no Worker.
-- `POST /admin/webhook` — exige `Authorization: Bearer <ADMIN_TOKEN>` e
-  cadastra na Efí a URL acima (`x-skip-mtls-checking: true`). Base pública:
-  `PUBLIC_BASE_URL` ou o host da requisição.
+- Webhook automático: ao subir com `PAYMENTS_ENABLED=true`, o próprio
+  servidor cadastra o webhook na Efí (PUT idempotente para a chave Pix
+  configurada, mesma URL HMAC, `x-skip-mtls-checking: true`, base
+  `PUBLIC_BASE_URL`), uma vez por configuração, sem derrubar o servidor se
+  falhar (nova tentativa após 60s, ex.: próximo `/health`). Com pagamentos
+  desligados, não cadastra nada. Assim o `ADMIN_TOKEN` nunca precisa sair
+  do Render.
+- `POST /admin/webhook` — caminho manual opcional: exige
+  `Authorization: Bearer <ADMIN_TOKEN>` e cadastra na Efí a URL acima.
+  Base pública: `PUBLIC_BASE_URL` ou o host da requisição.
 
 ## mTLS Efí
 

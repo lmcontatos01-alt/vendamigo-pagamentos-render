@@ -211,7 +211,10 @@ export async function configDiagnostics(env = process.env, deps = {}) {
     efiToken: false,
     efiTokenStatus: 0,
     efiTokenErrorKind: 'not_checked',
+    webhookRegistered: false,
+    webhookErrorKind: 'not_checked',
   };
+  Object.assign(out, webhookDiagnostics(env, deps));
   try {
     const u = new URL(env.PUBLIC_BASE_URL || '');
     out.publicBaseUrl = u.protocol === 'https:' && !!u.hostname;
@@ -329,7 +332,11 @@ async function efiJson(env, path, init = {}) {
   const res = await efiRequest(env, path, {
     ...init, headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json', ...(init.headers || {}) },
   });
-  if (!res.ok) throw new Error('efi ' + res.status + ' ' + (res.data.nome || res.data.error || ''));
+  if (!res.ok) {
+    const err = new Error('efi ' + res.status);
+    err.status = res.status;
+    throw err;
+  }
   return res.data;
 }
 
@@ -370,9 +377,42 @@ async function createCharge(env, orderId) {
   return { status: 200, body: { paymentStatus: 'aguardando-pagamento', copyPaste: fields.paymentCopyPaste } };
 }
 
-async function getStatus(env, orderId) {
-  const order = (await fsGet(env, 'orderTracking', orderId)) || (await fsGet(env, 'orders', orderId));
+export async function getStatus(env, orderId, deps = {}) {
+  const read = deps.fsGet || ((coll, id) => fsGet(env, coll, id));
+  const readOrder = async () => (await read('orderTracking', orderId)) || (await read('orders', orderId));
+  let order = await readOrder();
   if (!order) return { status: 404, body: { error: 'pedido nao encontrado' } };
+  // Não depender só do webhook (o Render gratuito dorme e o aviso pode
+  // atrasar): aguardando pagamento, reconsulta a cobrança na Efí via
+  // markPaid, que só marca pago com CONCLUIDA + chave + valor exatos e
+  // aplica liberação digital/fila de 48h pelas regras já existentes.
+  // Falha temporária da Efí não derruba a consulta: devolve o estado atual
+  // e o aplicativo pergunta de novo.
+  if (order.paymentStatus === 'aguardando-pagamento') {
+    const txid = order.paymentChargeId || txidForOrder(orderId);
+    let result = null;
+    try {
+      result = await (deps.markPaid ? deps.markPaid(txid) : markPaid(env, txid));
+    } catch { result = null; }
+    const updated = await readOrder();
+    if (updated) order = updated;
+    const removed = typeof result?.cobStatus === 'string' && result.cobStatus.startsWith('REMOVIDA');
+    const expiredAt = order.paymentExpiresAt && new Date(order.paymentExpiresAt) <= new Date();
+    if (order.paymentStatus === 'aguardando-pagamento' && (removed || expiredAt)) {
+      const now = new Date();
+      const fields = { paymentStatus: 'expirado', paymentUpdatedAt: now, updatedAt: now };
+      try {
+        await (deps.fsCommit ? deps.fsCommit([
+          { coll: 'orders', id: orderId, fields },
+          { coll: 'orderTracking', id: orderId, fields },
+        ]) : fsCommit(env, [
+          { coll: 'orders', id: orderId, fields },
+          { coll: 'orderTracking', id: orderId, fields },
+        ]));
+        order = { ...order, ...fields };
+      } catch { /* mantém aguardando; próxima consulta tenta de novo */ }
+    }
+  }
   return {
     status: 200,
     body: {
@@ -386,7 +426,7 @@ async function getStatus(env, orderId) {
 async function markPaid(env, txid) {
   // Reconsulta na Efí: nunca confiar só no corpo do webhook.
   const cob = await efiJson(env, '/v2/cob/' + encodeURIComponent(txid));
-  if (cob.status !== 'CONCLUIDA') return { ignored: 'status ' + cob.status };
+  if (cob.status !== 'CONCLUIDA') return { ignored: 'status ' + cob.status, cobStatus: cob.status || '' };
   if (cob.chave !== env.EFI_PIX_KEY) return { ignored: 'chave divergente' };
   const orders = await fsQueryEquals(env, 'orders', 'paymentChargeId', txid);
   if (!orders.length) return { ignored: 'pedido nao encontrado' };
@@ -430,6 +470,69 @@ async function registerWebhook(env, baseUrl) {
   return { ok: true };
 }
 
+// Cadastro automático do webhook ao subir, só com pagamentos ligados: o
+// ADMIN_TOKEN nunca precisa sair do Render nem passar por chat. O PUT na
+// Efí é idempotente (mesma chave, mesma URL HMAC); aqui ainda garantimos
+// uma tentativa por vez e sucesso uma vez por configuração. Falha não
+// derruba o servidor nem o /health: fica só a categoria genérica do erro
+// e uma nova tentativa pode acontecer depois de 60s (ex.: próximo /health).
+// Com pagamentos desligados, não cadastra nada.
+let webhookState = { key: '', registered: false, errorKind: 'not_checked', promise: null, lastAttemptAt: 0 };
+function webhookStateKey(env) {
+  const fingerprint = crypto.createHash('sha256')
+    .update(String(env.WEBHOOK_SECRET || '') + '\n' + String(env.EFI_PIX_KEY || '')).digest('hex');
+  return [env.EFI_ENV || 'homologacao', env.PUBLIC_BASE_URL || '', fingerprint].join('|');
+}
+export function webhookDiagnostics(env = process.env, deps = {}) {
+  if (deps.webhookState) {
+    return {
+      webhookRegistered: !!deps.webhookState.registered,
+      webhookErrorKind: String(deps.webhookState.errorKind || 'not_checked'),
+    };
+  }
+  if (env.PAYMENTS_ENABLED !== 'true')
+    return { webhookRegistered: false, webhookErrorKind: 'payments_disabled' };
+  if (webhookState.key !== webhookStateKey(env))
+    return { webhookRegistered: false, webhookErrorKind: 'not_checked' };
+  return { webhookRegistered: webhookState.registered, webhookErrorKind: webhookState.errorKind };
+}
+export async function ensureWebhookRegistered(env = process.env, deps = {}) {
+  if (env.PAYMENTS_ENABLED !== 'true') return webhookDiagnostics(env, deps);
+  const key = webhookStateKey(env);
+  if (webhookState.key !== key)
+    webhookState = { key, registered: false, errorKind: 'not_checked', promise: null, lastAttemptAt: 0 };
+  if (webhookState.registered) return webhookDiagnostics(env, deps);
+  if (webhookState.promise) return webhookState.promise;
+  if (webhookState.lastAttemptAt && Date.now() - webhookState.lastAttemptAt < 60 * 1000)
+    return webhookDiagnostics(env, deps);
+  let baseUrl = '';
+  try {
+    const u = new URL(env.PUBLIC_BASE_URL || '');
+    if (u.protocol === 'https:' && u.hostname) baseUrl = env.PUBLIC_BASE_URL.replace(/\/$/, '');
+  } catch { /* segue sem base */ }
+  if (!baseUrl || !present(env.WEBHOOK_SECRET) || !present(env.EFI_PIX_KEY) || /\s/.test(env.EFI_PIX_KEY.trim())) {
+    webhookState.errorKind = 'config_missing';
+    webhookState.lastAttemptAt = Date.now();
+    return webhookDiagnostics(env, deps);
+  }
+  webhookState.errorKind = 'pending';
+  webhookState.lastAttemptAt = Date.now();
+  webhookState.promise = (async () => {
+    try {
+      await (deps.registerWebhook ? deps.registerWebhook(baseUrl) : registerWebhook(env, baseUrl));
+      webhookState.registered = true;
+      webhookState.errorKind = 'none';
+    } catch (err) {
+      webhookState.registered = false;
+      webhookState.errorKind = classifyEfiTokenError(err).kind;
+    } finally {
+      webhookState.promise = null;
+    }
+    return webhookDiagnostics(env, deps);
+  })();
+  return webhookState.promise;
+}
+
 // ---------- HTTP ----------
 function corsHeaders(req) {
   const origin = req.headers.origin || '';
@@ -469,6 +572,9 @@ export function createHandler(env = process.env, deps = {}) {
     try {
       if (req.method === 'OPTIONS') { res.writeHead(204, corsHeaders(req)); res.end(); return; }
       if (url.pathname === '/health') {
+        // Ligado e ainda sem webhook: dispara o cadastro sem esperar por
+        // ele; falha vira só categoria no diagnóstico, health segue 200.
+        if (env.PAYMENTS_ENABLED === 'true') void ensureWebhookRegistered(env, deps);
         const config = deps.configDiagnostics ? await deps.configDiagnostics() : await configDiagnostics(env, deps);
         return sendJson(req, res, 200, { ok: true, env: env.EFI_ENV || 'homologacao', paymentsEnabled: env.PAYMENTS_ENABLED === 'true', config });
       }
@@ -501,6 +607,7 @@ export function createHandler(env = process.env, deps = {}) {
         const proto = req.headers['x-forwarded-proto'] || 'https';
         const baseUrl = env.PUBLIC_BASE_URL || (proto + '://' + req.headers.host);
         await doRegisterWebhook(baseUrl.replace(/\/$/, ''));
+        webhookState = { key: webhookStateKey(env), registered: true, errorKind: 'none', promise: null, lastAttemptAt: Date.now() };
         return sendJson(req, res, 200, { ok: true });
       }
       return sendJson(req, res, 404, { error: 'nao encontrado' });
@@ -512,7 +619,11 @@ export function createHandler(env = process.env, deps = {}) {
 }
 
 export function createServer(env = process.env, deps = {}) {
-  return http.createServer(createHandler(env, deps));
+  const server = http.createServer(createHandler(env, deps));
+  // Ao subir com pagamentos ligados, cadastra o webhook na Efí sozinho
+  // (idempotente, sem esperar e sem derrubar o servidor se falhar).
+  if (env.PAYMENTS_ENABLED === 'true') void ensureWebhookRegistered(env, deps);
+  return server;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

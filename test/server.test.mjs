@@ -7,7 +7,7 @@ import path from 'node:path';
 import {
   createServer, centsToAmount, amountToCents, txidForOrder,
   timingSafeEqual, toFsValue, fromFsValue, firstPemBlock, webhookHmac,
-  configDiagnostics,
+  configDiagnostics, ensureWebhookRegistered, webhookDiagnostics, getStatus,
 } from '../src/server.js';
 
 async function withServer(env, deps, fn) {
@@ -65,6 +65,7 @@ test('desligado por padrão: health ok, resto 503', async () => {
         firebaseServiceAccount: false, firebaseToken: false,
         efiCert: false, efiKey: false, efiCertKeyMatch: false, efiCertValidNow: false, efiToken: false,
         efiTokenStatus: 0, efiTokenErrorKind: 'not_checked',
+        webhookRegistered: false, webhookErrorKind: 'payments_disabled',
       },
     });
     const c = await fetch(base + '/charges', { method: 'POST', body: '{"orderId":"x"}' });
@@ -144,6 +145,7 @@ test('diagnóstico das chaves: só booleanos, sem expor valor', async () => {
       firebaseServiceAccount: true, firebaseToken: true,
       efiCert: false, efiKey: true, efiCertKeyMatch: false, efiCertValidNow: false, efiToken: false,
       efiTokenStatus: 0, efiTokenErrorKind: 'not_checked',
+      webhookRegistered: false, webhookErrorKind: 'payments_disabled',
     });
     assert.equal(JSON.stringify(ok).includes('falso'), false);
     // efiToken: só sim/não, sem token nem segredo no resultado.
@@ -209,4 +211,107 @@ test('diagnóstico das chaves: só booleanos, sem expor valor', async () => {
     assert.equal(invalid.firebaseServiceAccount, false);
     assert.equal(invalid.firebaseToken, false);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+test('webhook automático: desligado não cadastra; ligado cadastra uma vez', async () => {
+  let calls = 0;
+  const deps = { registerWebhook: async () => { calls++; return { ok: true }; } };
+  const base = {
+    EFI_ENV: 'producao', PUBLIC_BASE_URL: 'https://exemplo.onrender.com',
+    WEBHOOK_SECRET: 'segredo-webhook-falso', EFI_PIX_KEY: 'chave-pix-falsa',
+    EFI_CERT_PATH: '/nao-existe/cert.pem', EFI_KEY_PATH: '/nao-existe/key.pem',
+  };
+  const off = await ensureWebhookRegistered({ ...base, PAYMENTS_ENABLED: 'false' }, deps);
+  assert.deepEqual(off, { webhookRegistered: false, webhookErrorKind: 'payments_disabled' });
+  assert.equal(calls, 0);
+
+  const env = { ...base, PAYMENTS_ENABLED: 'true' };
+  const [a, b] = await Promise.all([ensureWebhookRegistered(env, deps), ensureWebhookRegistered(env, deps)]);
+  assert.deepEqual(a, { webhookRegistered: true, webhookErrorKind: 'none' });
+  assert.deepEqual(b, a);
+  const again = await ensureWebhookRegistered(env, deps);
+  assert.deepEqual(again, a);
+  assert.equal(calls, 1);
+  const diag = await configDiagnostics(env, {});
+  assert.equal(diag.webhookRegistered, true);
+  assert.equal(diag.webhookErrorKind, 'none');
+  const text = JSON.stringify(diag);
+  assert.equal(text.includes('segredo-webhook-falso'), false);
+  assert.equal(text.includes('chave-pix-falsa'), false);
+  assert.equal(text.includes('hmac'), false);
+});
+test('webhook automático: falha não derruba o health', async () => {
+  const env = {
+    PAYMENTS_ENABLED: 'true', EFI_ENV: 'producao',
+    PUBLIC_BASE_URL: 'https://falha.onrender.com',
+    WEBHOOK_SECRET: 'segredo-falha-falso', EFI_PIX_KEY: 'chave-falha-falsa',
+    EFI_CERT_PATH: '/nao-existe/cert.pem', EFI_KEY_PATH: '/nao-existe/key.pem',
+  };
+  let calls = 0;
+  const deps = {
+    registerWebhook: async () => {
+      calls++;
+      const err = new Error('corpo-secreto-falso');
+      err.status = 401;
+      throw err;
+    },
+  };
+  const result = await ensureWebhookRegistered(env, deps);
+  assert.deepEqual(result, { webhookRegistered: false, webhookErrorKind: 'unauthorized' });
+  assert.equal(calls, 1);
+  await withServer(env, deps, async base => {
+    const h = await fetch(base + '/health');
+    assert.equal(h.status, 200);
+    const body = await h.json();
+    assert.equal(body.paymentsEnabled, true);
+    assert.equal(body.config.webhookRegistered, false);
+    assert.equal(body.config.webhookErrorKind, 'unauthorized');
+    assert.equal(JSON.stringify(body).includes('secreto'), false);
+    assert.equal(JSON.stringify(body).includes('hmac'), false);
+  });
+  // Dentro da janela de 60s não bate de novo na Efí a cada health.
+  assert.equal(calls, 1);
+  assert.deepEqual(webhookDiagnostics(env), result);
+});
+test('status reconsulta a Efí antes de marcar pago', async () => {
+  let order = {
+    paymentStatus: 'aguardando-pagamento', paymentChargeId: 'txid-teste',
+    paymentCopyPaste: 'copia', paymentExpiresAt: new Date(Date.now() + 3600 * 1000).toISOString(),
+  };
+  const seen = [];
+  const deps = {
+    fsGet: async () => order,
+    markPaid: async txid => {
+      seen.push(txid);
+      order = { ...order, paymentStatus: 'pago', paymentCopyPaste: '' };
+      return { ok: true };
+    },
+  };
+  const r = await getStatus({}, 'pedido1', deps);
+  assert.deepEqual(seen, ['txid-teste']);
+  assert.equal(r.status, 200);
+  assert.equal(r.body.paymentStatus, 'pago');
+  assert.equal(r.body.copyPaste, '');
+
+  // Efí fora do ar: devolve aguardando, sem derrubar a consulta.
+  const waiting = {
+    paymentStatus: 'aguardando-pagamento', paymentChargeId: 'txid-teste',
+    paymentCopyPaste: 'copia', paymentExpiresAt: new Date(Date.now() + 3600 * 1000).toISOString(),
+  };
+  const r2 = await getStatus({}, 'pedido1', {
+    fsGet: async () => waiting,
+    markPaid: async () => { throw new Error('efi fora'); },
+  });
+  assert.equal(r2.body.paymentStatus, 'aguardando-pagamento');
+  assert.equal(r2.body.copyPaste, 'copia');
+
+  // Cobrança removida/expirada na Efí: marca expirado para gerar novo QR.
+  let expired = { ...waiting, paymentExpiresAt: new Date(Date.now() - 1000).toISOString() };
+  const writes = [];
+  const r3 = await getStatus({}, 'pedido1', {
+    fsGet: async () => expired,
+    markPaid: async () => ({ ignored: 'status ATIVA', cobStatus: 'ATIVA' }),
+    fsCommit: async w => { writes.push(...w); expired = { ...expired, paymentStatus: 'expirado' }; },
+  });
+  assert.equal(r3.body.paymentStatus, 'expirado');
+  assert.equal(writes.length, 2);
 });
