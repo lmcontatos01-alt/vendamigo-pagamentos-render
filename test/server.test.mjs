@@ -7,7 +7,7 @@ import path from 'node:path';
 import {
   createServer, centsToAmount, amountToCents, txidForOrder,
   timingSafeEqual, toFsValue, fromFsValue, firstPemBlock, webhookHmac,
-  configDiagnostics, ensureWebhookRegistered, webhookDiagnostics, getStatus,
+  configDiagnostics, ensureWebhookRegistered, webhookDiagnostics, getStatus, createCharge, lastChargeDiagnostics, classifyChargeError,
 } from '../src/server.js';
 
 async function withServer(env, deps, fn) {
@@ -66,6 +66,7 @@ test('desligado por padrão: health ok, resto 503', async () => {
         efiCert: false, efiKey: false, efiCertKeyMatch: false, efiCertValidNow: false, efiToken: false,
         efiTokenStatus: 0, efiTokenErrorKind: 'not_checked',
         webhookRegistered: false, webhookErrorKind: 'payments_disabled',
+        lastChargeStatus: 0, lastChargeErrorKind: 'not_checked', lastChargeStage: '', lastChargeAt: null,
       },
     });
     const c = await fetch(base + '/charges', { method: 'POST', body: '{"orderId":"x"}' });
@@ -146,6 +147,7 @@ test('diagnóstico das chaves: só booleanos, sem expor valor', async () => {
       efiCert: false, efiKey: true, efiCertKeyMatch: false, efiCertValidNow: false, efiToken: false,
       efiTokenStatus: 0, efiTokenErrorKind: 'not_checked',
       webhookRegistered: false, webhookErrorKind: 'payments_disabled',
+      lastChargeStatus: 0, lastChargeErrorKind: 'not_checked', lastChargeStage: '', lastChargeAt: null,
     });
     assert.equal(JSON.stringify(ok).includes('falso'), false);
     // efiToken: só sim/não, sem token nem segredo no resultado.
@@ -314,4 +316,40 @@ test('status reconsulta a Efí antes de marcar pago', async () => {
   });
   assert.equal(r3.body.paymentStatus, 'expirado');
   assert.equal(writes.length, 2);
+});
+
+test('charges: txid duplicado reaproveita cobrança existente e QR cai para copia-e-cola', async () => {
+  const order = { paymentChannel: 'aplicativo', payment: 'Pix pelo aplicativo (QR Code)', status: 'novo', paymentStatus: 'aguardando-provedor', totalCents: 150, paymentAmountCents: 150 };
+  const calls = [];
+  const r = await createCharge({ EFI_PIX_KEY: 'chave-teste' }, 'pedido-teste', {
+    fsGet: async () => order,
+    fsCommit: async writes => { calls.push(['commit', writes.length]); },
+    efiJson: async (path, init = {}) => {
+      calls.push([init.method || 'GET', path]);
+      if (init.method === 'PUT') { const e = new Error('efi 409'); e.status = 409; e.efiNome = 'txid_duplicado'; throw e; }
+      if (path.startsWith('/v2/cob/')) return { status: 'ATIVA', chave: 'chave-teste', valor: { original: '1.50' }, loc: { id: 7 }, pixCopiaECola: 'copia-existente' };
+      const e = new Error('efi 500'); e.status = 500; throw e;
+    },
+  });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.copyPaste, 'copia-existente');
+  assert.equal(lastChargeDiagnostics().lastChargeErrorKind, 'none');
+});
+
+test('charges: chave Pix inválida vira categoria segura sem segredo', async () => {
+  const order = { paymentChannel: 'aplicativo', payment: 'Pix pelo aplicativo (QR Code)', status: 'novo', paymentStatus: 'aguardando-provedor', totalCents: 150, paymentAmountCents: 150 };
+  const r = await createCharge({ EFI_PIX_KEY: 'nao-expor' }, 'pedido-teste-2', {
+    fsGet: async () => order,
+    fsCommit: async () => {},
+    efiJson: async () => { const e = new Error('efi 400'); e.status = 400; e.efiNome = 'chave_invalida'; throw e; },
+  });
+  assert.equal(r.status, 502);
+  assert.equal(r.body.errorKind, 'invalid_pix_key');
+  const diag = lastChargeDiagnostics();
+  assert.equal(diag.lastChargeStatus, 400);
+  assert.equal(diag.lastChargeErrorKind, 'invalid_pix_key');
+  assert.equal(diag.lastChargeStage, 'create_cob');
+  assert.ok(diag.lastChargeAt);
+  assert.ok(!JSON.stringify(diag).includes('nao-expor'));
+  assert.deepEqual(classifyChargeError({ status: 403, efiNome: 'acesso_negado' }), { status: 403, kind: 'forbidden' });
 });

@@ -82,3 +82,7 @@ curl localhost:10000/health
 Repositório público só com código, sem segredos. Os segredos e os Secret
 Files (`cert.pem`/`key.pem`) são cadastrados apenas no painel do Render.
 Testar em homologação antes de ligar `PAYMENTS_ENABLED=true`.
+
+## Diagnóstico da última cobrança
+
+O `/health` inclui `lastChargeStatus`, `lastChargeErrorKind`, `lastChargeStage` e `lastChargeAt`: só código HTTP, categoria genérica, etapa e hora da última tentativa de gerar Pix. Não expõe pedido, chave Pix, token, QR, copia-e-cola nem corpo/mensagem da Efí. Tentativa repetida do mesmo pedido reaproveita a cobrança existente na Efí (409 `txid_duplicado` não trava o cliente) e usa o `pixCopiaECola` da cobrança se o endpoint da imagem do QR falhar.

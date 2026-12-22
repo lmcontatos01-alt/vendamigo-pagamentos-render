@@ -138,7 +138,8 @@ function fsBase(env) {
 async function fsFetch(env, path, init = {}) {
   const token = await googleAccessToken(env);
   const res = await fetch(fsBase(env) + path, {
-    ...init, headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json', ...(init.headers || {}) },
+    ...init, signal: init.signal || AbortSignal.timeout(10000),
+    headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json', ...(init.headers || {}) },
   });
   if (res.status === 404) return null;
   if (!res.ok) throw new Error('firestore ' + res.status);
@@ -213,6 +214,7 @@ export async function configDiagnostics(env = process.env, deps = {}) {
     efiTokenErrorKind: 'not_checked',
     webhookRegistered: false,
     webhookErrorKind: 'not_checked',
+    ...lastChargeDiagnostics(),
   };
   Object.assign(out, webhookDiagnostics(env, deps));
   try {
@@ -301,7 +303,7 @@ function efiRequest(env, path, init = {}) {
       });
     });
     req.on('error', reject);
-    req.setTimeout(init.timeoutMs || 30000, () => {
+    req.setTimeout(init.timeoutMs || 15000, () => {
       const err = new Error('efi timeout');
       err.code = 'ETIMEDOUT';
       req.destroy(err);
@@ -335,46 +337,147 @@ async function efiJson(env, path, init = {}) {
   if (!res.ok) {
     const err = new Error('efi ' + res.status);
     err.status = res.status;
+    // Só o nome/código do erro da Efí, se for um identificador simples:
+    // nunca a mensagem/corpo, que pode trazer dado da conta ou da chave.
+    const nome = String(res.data?.nome || res.data?.error || '');
+    if (/^[a-z][a-z0-9_]{2,60}$/.test(nome)) err.efiNome = nome;
     throw err;
   }
   return res.data;
 }
 
-// ---------- Regras de negócio (mesmas do cloudflare-worker) ----------
-async function createCharge(env, orderId) {
-  const order = await fsGet(env, 'orders', orderId);
-  if (!order) return { status: 404, body: { error: 'pedido nao encontrado' } };
-  if (order.paymentChannel !== 'aplicativo' || order.payment !== 'Pix pelo aplicativo (QR Code)')
-    return { status: 409, body: { error: 'pedido nao e Pix pelo aplicativo' } };
-  if (order.status === 'cancelado') return { status: 409, body: { error: 'pedido cancelado' } };
-  if (order.paymentStatus === 'pago') return { status: 200, body: { paymentStatus: 'pago' } };
-  const cents = order.paymentAmountCents || order.totalCents;
-  if (cents !== order.totalCents) return { status: 409, body: { error: 'valor divergente' } };
-  if (order.paymentCopyPaste && order.paymentStatus === 'aguardando-pagamento' &&
-      order.paymentExpiresAt && new Date(order.paymentExpiresAt) > new Date())
-    return { status: 200, body: { paymentStatus: 'aguardando-pagamento', copyPaste: order.paymentCopyPaste } };
-
-  const txid = txidForOrder(orderId);
-  const cob = await efiJson(env, '/v2/cob/' + txid, {
-    method: 'PUT',
-    body: JSON.stringify({
-      calendario: { expiracao: 3600 },
-      valor: { original: centsToAmount(cents) },
-      chave: env.EFI_PIX_KEY,
-      solicitacaoPagador: 'Pedido Vendamigo ' + orderId.slice(0, 6).toUpperCase(),
-    }),
-  });
-  const qr = await efiJson(env, `/v2/loc/${cob.loc.id}/qrcode`);
-  const fields = {
-    paymentStatus: 'aguardando-pagamento', paymentChargeId: txid,
-    paymentQrCode: qr.imagemQrcode || '', paymentCopyPaste: qr.qrcode || '',
-    paymentExpiresAt: new Date(Date.now() + 3600 * 1000), paymentUpdatedAt: new Date(), updatedAt: new Date(),
+// Diagnóstico seguro da última tentativa de cobrança: só código HTTP,
+// categoria genérica, etapa e hora. Sem orderId, chave Pix, token, QR,
+// copia-e-cola ou corpo/mensagem da Efí.
+let lastChargeState = { lastChargeStatus: 0, lastChargeErrorKind: 'not_checked', lastChargeStage: '', lastChargeAt: null };
+const EFI_CHARGE_ERROR_KINDS = {
+  chave_invalida: 'invalid_pix_key',
+  txid_duplicado: 'duplicate_txid',
+  cobranca_nao_encontrada: 'charge_not_found',
+  status_cobranca_invalido: 'invalid_charge_status',
+  acesso_negado: 'forbidden',
+  unauthorized: 'unauthorized',
+  forbidden: 'forbidden',
+};
+export function classifyChargeError(err, stage = '') {
+  const status = Number.isInteger(err?.status) ? err.status : 0;
+  if (err?.chargeKind) return { status, kind: err.chargeKind };
+  if (err?.efiNome && EFI_CHARGE_ERROR_KINDS[err.efiNome]) return { status, kind: EFI_CHARGE_ERROR_KINDS[err.efiNome] };
+  if (/firestore|google auth|conta de servico/i.test(String(err?.message || ''))) return { status, kind: 'database' };
+  const classified = classifyEfiTokenError(err);
+  return { status: classified.status, kind: classified.kind === 'unknown' && stage ? 'unknown_' + stage : classified.kind };
+}
+function recordCharge(status, kind, stage) {
+  lastChargeState = {
+    lastChargeStatus: status, lastChargeErrorKind: kind,
+    lastChargeStage: stage, lastChargeAt: new Date().toISOString(),
   };
-  await fsCommit(env, [
-    { coll: 'orders', id: orderId, fields },
-    { coll: 'orderTracking', id: orderId, fields },
-  ]);
-  return { status: 200, body: { paymentStatus: 'aguardando-pagamento', copyPaste: fields.paymentCopyPaste } };
+}
+export function lastChargeDiagnostics() { return { ...lastChargeState }; }
+
+// ---------- Regras de negócio (mesmas do cloudflare-worker) ----------
+export async function createCharge(env, orderId, deps = {}) {
+  const readOrder = deps.fsGet || ((coll, id) => fsGet(env, coll, id));
+  const commit = deps.fsCommit || (writes => fsCommit(env, writes));
+  const efi = deps.efiJson || ((path, init) => efiJson(env, path, init));
+  let stage = 'read_order';
+  try {
+    const order = await readOrder('orders', orderId);
+    stage = 'validate';
+    if (!order) { recordCharge(404, 'order_not_found', stage); return { status: 404, body: { error: 'pedido nao encontrado', errorKind: 'order_not_found' } }; }
+    if (order.paymentChannel !== 'aplicativo' || order.payment !== 'Pix pelo aplicativo (QR Code)') {
+      recordCharge(409, 'not_app_pix', stage);
+      return { status: 409, body: { error: 'pedido nao e Pix pelo aplicativo', errorKind: 'not_app_pix' } };
+    }
+    if (order.status === 'cancelado') { recordCharge(409, 'order_cancelled', stage); return { status: 409, body: { error: 'pedido cancelado', errorKind: 'order_cancelled' } }; }
+    if (order.paymentStatus === 'pago') { recordCharge(200, 'none', 'done'); return { status: 200, body: { paymentStatus: 'pago' } }; }
+    const cents = order.paymentAmountCents || order.totalCents;
+    if (cents !== order.totalCents) { recordCharge(409, 'amount_mismatch', stage); return { status: 409, body: { error: 'valor divergente', errorKind: 'amount_mismatch' } }; }
+    if (order.paymentCopyPaste && order.paymentStatus === 'aguardando-pagamento' &&
+        order.paymentExpiresAt && new Date(order.paymentExpiresAt) > new Date()) {
+      recordCharge(200, 'none', 'done');
+      return { status: 200, body: { paymentStatus: 'aguardando-pagamento', copyPaste: order.paymentCopyPaste, paymentExpiresAt: order.paymentExpiresAt } };
+    }
+
+    // Mesmo pedido, mesmo txid: se uma tentativa anterior criou a cobrança
+    // na Efí mas a resposta/QR/salvamento falhou, o PUT repetido responde
+    // 409 txid_duplicado. Nesse caso reaproveita a cobrança existente em
+    // vez de travar o cliente girando. Cobrança removida/expirada ganha
+    // txid novo determinístico a partir do vencimento anterior.
+    let txid = order.paymentChargeId || txidForOrder(orderId);
+    const putCob = tx => efi('/v2/cob/' + tx, {
+      method: 'PUT',
+      body: JSON.stringify({
+        calendario: { expiracao: 3600 },
+        valor: { original: centsToAmount(cents) },
+        chave: env.EFI_PIX_KEY,
+        solicitacaoPagador: 'Pedido Vendamigo ' + orderId.slice(0, 6).toUpperCase(),
+      }),
+    });
+    stage = 'create_cob';
+    let cob;
+    try {
+      cob = await putCob(txid);
+    } catch (err) {
+      if (err?.status !== 409) throw err;
+      cob = await efi('/v2/cob/' + encodeURIComponent(txid));
+      if (String(cob.status || '').startsWith('REMOVIDA')) {
+        txid = txidForOrder(orderId + ':retry:' + (order.paymentExpiresAt || cob.status));
+        cob = await putCob(txid);
+      }
+    }
+    if (cob.status === 'CONCLUIDA') {
+      stage = 'save_order';
+      const now = new Date();
+      const fields = { paymentStatus: 'pago', paymentChargeId: txid, paymentUpdatedAt: now, updatedAt: now };
+      await commit([{ coll: 'orders', id: orderId, fields }, { coll: 'orderTracking', id: orderId, fields }]);
+      recordCharge(200, 'none', 'done');
+      return { status: 200, body: { paymentStatus: 'pago' } };
+    }
+    if (cob.chave && env.EFI_PIX_KEY && cob.chave !== env.EFI_PIX_KEY) {
+      const err = new Error('chave divergente'); err.chargeKind = 'invalid_pix_key'; throw err;
+    }
+    if (cob.valor?.original && amountToCents(cob.valor.original) !== cents) {
+      const err = new Error('valor divergente'); err.chargeKind = 'amount_mismatch'; throw err;
+    }
+
+    // A própria cobrança já traz pixCopiaECola; o endpoint de QR é só para
+    // a imagem. Se ele falhar, o copia-e-cola ainda destrava o pagamento.
+    stage = 'get_qr';
+    let copyPaste = String(cob.pixCopiaECola || '').trim();
+    let qrImage = '';
+    if (cob.loc?.id) {
+      try {
+        const qr = await efi(`/v2/loc/${cob.loc.id}/qrcode`);
+        copyPaste = String(qr.qrcode || copyPaste).trim();
+        qrImage = qr.imagemQrcode || '';
+      } catch (err) {
+        if (!copyPaste) throw err;
+      }
+    }
+    if (!copyPaste) {
+      const err = new Error('sem copia e cola'); err.chargeKind = 'missing_copy_paste'; throw err;
+    }
+
+    stage = 'save_order';
+    const expiresAt = new Date(Date.now() + 3600 * 1000);
+    const fields = {
+      paymentStatus: 'aguardando-pagamento', paymentChargeId: txid,
+      paymentQrCode: qrImage, paymentCopyPaste: copyPaste,
+      paymentExpiresAt: expiresAt, paymentUpdatedAt: new Date(), updatedAt: new Date(),
+    };
+    await commit([
+      { coll: 'orders', id: orderId, fields },
+      { coll: 'orderTracking', id: orderId, fields },
+    ]);
+    recordCharge(200, 'none', 'done');
+    return { status: 200, body: { paymentStatus: 'aguardando-pagamento', copyPaste, paymentExpiresAt: expiresAt.toISOString() } };
+  } catch (err) {
+    const { status, kind } = classifyChargeError(err, stage);
+    recordCharge(status, kind, stage);
+    console.error('charge', stage, status, kind);
+    return { status: 502, body: { error: 'falha ao gerar Pix', errorKind: kind, stage } };
+  }
 }
 
 export async function getStatus(env, orderId, deps = {}) {
