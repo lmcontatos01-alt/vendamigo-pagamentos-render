@@ -1,0 +1,38 @@
+# Blueprint do Render — Vendamigo pagamentos (Node puro, sem dependências).
+# NENHUM segredo neste arquivo: valores marcados sync:false são preenchidos
+# no painel do Render na hora de criar o serviço.
+# Além das variáveis abaixo, cadastrar como Secret Files no painel:
+#   cert.pem  -> montado em /etc/secrets/cert.pem
+#   key.pem   -> montado em /etc/secrets/key.pem
+# (o código lê só o primeiro bloco PEM de cada arquivo)
+services:
+  - type: web
+    name: vendamigo-pagamentos
+    runtime: node
+    plan: free
+    buildCommand: "true"
+    startCommand: node src/server.js
+    healthCheckPath: /health
+    envVars:
+      # Não secretas
+      - key: PAYMENTS_ENABLED
+        value: "false"
+      - key: EFI_ENV
+        value: homologacao
+      - key: FIREBASE_PROJECT_ID
+        value: agua-e-gas-pedidos
+      # Secretas — preencher no painel (placeholders, sem valor aqui)
+      - key: EFI_CLIENT_ID
+        sync: false
+      - key: EFI_CLIENT_SECRET
+        sync: false
+      - key: EFI_PIX_KEY
+        sync: false
+      - key: WEBHOOK_SECRET
+        sync: false
+      - key: ADMIN_TOKEN
+        sync: false
+      - key: FIREBASE_SERVICE_ACCOUNT_JSON
+        sync: false
+      - key: PUBLIC_BASE_URL
+        sync: false

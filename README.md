@@ -1,0 +1,58 @@
+# Vendamigo pagamentos — backend Render (Node puro)
+
+Alternativa ao `cloudflare-worker/` (que recusou o certificado da Efí no mTLS),
+reaproveitando a mesma lógica de negócio. Node puro, **sem dependências**,
+**desligado por padrão** (`PAYMENTS_ENABLED=false`): sem essa variável em
+`true`, só `/health` responde e o resto devolve 503. Nenhum segredo no código.
+
+## Rotas
+
+- `GET /health` — `{ ok, env, paymentsEnabled }`, sempre responde.
+- `POST /charges` `{ orderId }` — valida pedido/valor no Firestore, cria a
+  cobrança imediata na Efí (txid determinístico por pedido), grava QR e
+  copia-e-cola em `orders` + `orderTracking`.
+- `GET /status?orderId=...` — `paymentStatus`, copia-e-cola (se aguardando)
+  e expiração, lidos de `orderTracking`/`orders`.
+- `POST /webhook?hmac=...&ignorar=` — a Efí acrescenta `/pix` ao fim da URL
+  cadastrada; com `&ignorar=` o sufixo vira valor do parâmetro e a rota segue
+  `/webhook`. O `hmac` é `HMAC-SHA256(WEBHOOK_SECRET, "vendamigo-webhook")`
+  em hex, conferido em tempo constante. Antes de marcar pago, **reconsulta a
+  cobrança na Efí** e só aceita `CONCLUIDA` com chave e valor exatos; libera
+  digital e fila de 48h como no Worker.
+- `POST /admin/webhook` — exige `Authorization: Bearer <ADMIN_TOKEN>` e
+  cadastra na Efí a URL acima (`x-skip-mtls-checking: true`). Base pública:
+  `PUBLIC_BASE_URL` ou o host da requisição.
+
+## mTLS Efí
+
+`https.Agent` com certificado cliente lido dos Secret Files do Render
+`/etc/secrets/cert.pem` e `/etc/secrets/key.pem` (caminhos trocáveis por
+`EFI_CERT_PATH`/`EFI_KEY_PATH`). De cada arquivo é extraído **só o primeiro
+bloco PEM** — o `cert.pem` pode vir com a cadeia junto, mas para a Efí vale o
+certificado folha. O agente é criado sob demanda, só quando uma chamada à
+Efí acontece (com pagamentos desligados, nenhum arquivo é lido).
+
+## Configuração (painel do Render, nada no código)
+
+Variáveis: `PAYMENTS_ENABLED=false`, `EFI_ENV=homologacao`,
+`FIREBASE_PROJECT_ID=agua-e-gas-pedidos` e, como segredos (`sync: false` no
+`render.yaml`): `EFI_CLIENT_ID`, `EFI_CLIENT_SECRET`, `EFI_PIX_KEY`,
+`WEBHOOK_SECRET`, `ADMIN_TOKEN`, `FIREBASE_SERVICE_ACCOUNT_JSON`,
+`PUBLIC_BASE_URL`. Secret Files: `cert.pem` e `key.pem`.
+
+Firestore é acessado por service account (JWT RS256 assinado com
+`node:crypto`, REST), igual ao Worker.
+
+## Rodar e testar local
+
+```sh
+npm test          # node --test, sem rede e sem segredos reais
+npm start         # sobe desligado na porta $PORT (padrão 10000)
+curl localhost:10000/health
+```
+
+## Estado
+
+Repositório público só com código, sem segredos. Os segredos e os Secret
+Files (`cert.pem`/`key.pem`) são cadastrados apenas no painel do Render.
+Testar em homologação antes de ligar `PAYMENTS_ENABLED=true`.

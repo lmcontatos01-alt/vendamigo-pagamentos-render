@@ -1,0 +1,383 @@
+// Vendamigo — backend Pix Efí em Node puro para Render (DESLIGADO por padrão).
+// Sem dependências. Segredos só por variáveis de ambiente / Secret Files do Render:
+// EFI_CLIENT_ID, EFI_CLIENT_SECRET, EFI_PIX_KEY, WEBHOOK_SECRET, ADMIN_TOKEN,
+// FIREBASE_SERVICE_ACCOUNT_JSON e arquivos /etc/secrets/cert.pem + /etc/secrets/key.pem.
+// Nenhum segredo fica no navegador, no código ou em log. PAYMENTS_ENABLED=false é o padrão.
+
+import http from 'node:http';
+import https from 'node:https';
+import fs from 'node:fs';
+import crypto from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+
+const EFI_BASE = {
+  homologacao: 'https://pix-h.api.efipay.com.br',
+  producao: 'https://pix.api.efipay.com.br',
+};
+const ALLOWED_ORIGINS = [
+  'https://agua-e-gas-pedidos.firebaseapp.com',
+  'https://agua-e-gas-pedidos.web.app',
+];
+const MAX_BODY_BYTES = 256 * 1024;
+
+export function centsToAmount(cents) {
+  if (!Number.isInteger(cents) || cents <= 0) throw new Error('valor invalido');
+  return (cents / 100).toFixed(2);
+}
+export function amountToCents(amount) {
+  const m = /^(\d+)\.(\d{2})$/.exec(String(amount || ''));
+  return m ? Number(m[1]) * 100 + Number(m[2]) : null;
+}
+export function txidForOrder(orderId) {
+  const hex = crypto.createHash('sha256').update('vendamigo:' + orderId).digest('hex');
+  return ('VM' + hex).slice(0, 32); // 32 chars alfanumericos (Efí aceita 26-35)
+}
+export function timingSafeEqual(a, b) {
+  const ea = Buffer.from(String(a || ''));
+  const eb = Buffer.from(String(b || ''));
+  if (ea.length !== eb.length || ea.length === 0) return false;
+  return crypto.timingSafeEqual(ea, eb);
+}
+// Extrai só o primeiro bloco PEM (o cert.pem pode vir com a cadeia junto;
+// para o mTLS de saída da Efí interessa o certificado folha / a chave).
+export function firstPemBlock(text) {
+  const m = /-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----/.exec(String(text || ''));
+  if (!m) throw new Error('PEM invalido');
+  return m[0] + '\n';
+}
+// HMAC que vai na URL do webhook: /webhook?hmac=<hmac>&ignorar=
+// A Efí acrescenta "/pix" ao fim da URL cadastrada; com "&ignorar=" esse
+// sufixo vira valor do parâmetro ignorar e a rota continua sendo /webhook.
+export function webhookHmac(secret) {
+  return crypto.createHmac('sha256', String(secret || '')).update('vendamigo-webhook').digest('hex');
+}
+
+// ---------- Firestore REST (service account, só no servidor) ----------
+export function toFsValue(v) {
+  if (v === null || v === undefined) return { nullValue: null };
+  if (typeof v === 'boolean') return { booleanValue: v };
+  if (typeof v === 'number') return Number.isInteger(v) ? { integerValue: String(v) } : { doubleValue: v };
+  if (typeof v === 'string') return { stringValue: v };
+  if (v instanceof Date) return { timestampValue: v.toISOString() };
+  if (Array.isArray(v)) return { arrayValue: { values: v.map(toFsValue) } };
+  return { mapValue: { fields: Object.fromEntries(Object.entries(v).map(([k, x]) => [k, toFsValue(x)])) } };
+}
+export function fromFsValue(v) {
+  if (!v || typeof v !== 'object') return null;
+  if ('nullValue' in v) return null;
+  if ('booleanValue' in v) return v.booleanValue;
+  if ('integerValue' in v) return Number(v.integerValue);
+  if ('doubleValue' in v) return v.doubleValue;
+  if ('stringValue' in v) return v.stringValue;
+  if ('timestampValue' in v) return v.timestampValue;
+  if ('arrayValue' in v) return (v.arrayValue.values || []).map(fromFsValue);
+  if ('mapValue' in v) return Object.fromEntries(Object.entries(v.mapValue.fields || {}).map(([k, x]) => [k, fromFsValue(x)]));
+  return null;
+}
+const docToObject = doc => doc ? Object.fromEntries(Object.entries(doc.fields || {}).map(([k, v]) => [k, fromFsValue(v)])) : null;
+const b64url = input => Buffer.from(input).toString('base64url');
+
+let googleTokenCache = { token: '', exp: 0 };
+async function googleAccessToken(env) {
+  if (googleTokenCache.token && googleTokenCache.exp > Date.now() + 60000) return googleTokenCache.token;
+  const sa = JSON.parse(env.FIREBASE_SERVICE_ACCOUNT_JSON);
+  const now = Math.floor(Date.now() / 1000);
+  const header = b64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+  const claims = b64url(JSON.stringify({
+    iss: sa.client_email, scope: 'https://www.googleapis.com/auth/datastore',
+    aud: 'https://oauth2.googleapis.com/token', iat: now, exp: now + 3600,
+  }));
+  const signer = crypto.createSign('RSA-SHA256');
+  signer.update(header + '.' + claims);
+  const assertion = header + '.' + claims + '.' + signer.sign(sa.private_key).toString('base64url');
+  const res = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion }),
+  });
+  if (!res.ok) throw new Error('google auth ' + res.status);
+  const data = await res.json();
+  googleTokenCache = { token: data.access_token, exp: Date.now() + (data.expires_in || 3600) * 1000 };
+  return data.access_token;
+}
+function fsBase(env) {
+  const project = env.FIREBASE_PROJECT_ID || 'agua-e-gas-pedidos';
+  return `https://firestore.googleapis.com/v1/projects/${project}/databases/(default)/documents`;
+}
+async function fsFetch(env, path, init = {}) {
+  const token = await googleAccessToken(env);
+  const res = await fetch(fsBase(env) + path, {
+    ...init, headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json', ...(init.headers || {}) },
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error('firestore ' + res.status);
+  return res.json();
+}
+const fsGet = async (env, coll, id) => docToObject(await fsFetch(env, `/${coll}/${encodeURIComponent(id)}`));
+async function fsQueryEquals(env, coll, field, value) {
+  const out = await fsFetch(env, ':runQuery', {
+    method: 'POST',
+    body: JSON.stringify({ structuredQuery: { from: [{ collectionId: coll }], where: { fieldFilter: { field: { fieldPath: field }, op: 'EQUAL', value: toFsValue(value) } }, limit: 20 } }),
+  });
+  return (out || []).filter(r => r.document).map(r => ({ id: r.document.name.split('/').pop(), ...docToObject(r.document) }));
+}
+async function fsCommit(env, writes) {
+  const project = env.FIREBASE_PROJECT_ID || 'agua-e-gas-pedidos';
+  const prefix = `projects/${project}/databases/(default)/documents`;
+  await fsFetch(env, ':commit', {
+    method: 'POST',
+    body: JSON.stringify({
+      writes: writes.map(w => ({
+        update: { name: `${prefix}/${w.coll}/${w.id}`, fields: Object.fromEntries(Object.entries(w.fields).map(([k, v]) => [k, toFsValue(v)])) },
+        updateMask: { fieldPaths: Object.keys(w.fields) },
+        currentDocument: w.createOnly ? { exists: false } : { exists: true },
+      })),
+    }),
+  });
+}
+
+// ---------- Efí (mTLS de saída com https.Agent) ----------
+let efiAgent = null;
+export function loadEfiAgent(env = process.env) {
+  if (efiAgent) return efiAgent;
+  const certPath = env.EFI_CERT_PATH || '/etc/secrets/cert.pem';
+  const keyPath = env.EFI_KEY_PATH || '/etc/secrets/key.pem';
+  const cert = firstPemBlock(fs.readFileSync(certPath, 'utf8'));
+  const key = firstPemBlock(fs.readFileSync(keyPath, 'utf8'));
+  efiAgent = new https.Agent({ cert, key, keepAlive: true });
+  return efiAgent;
+}
+function efiRequest(env, path, init = {}) {
+  const base = EFI_BASE[env.EFI_ENV || 'homologacao'];
+  if (!base) return Promise.reject(new Error('EFI_ENV invalido'));
+  const url = new URL(base + path);
+  const body = init.body || null;
+  return new Promise((resolve, reject) => {
+    const req = https.request({
+      hostname: url.hostname, port: 443, path: url.pathname + url.search,
+      method: init.method || 'GET', agent: loadEfiAgent(env),
+      headers: { ...(init.headers || {}), ...(body ? { 'content-length': Buffer.byteLength(body) } : {}) },
+    }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let data = {};
+        try { data = text ? JSON.parse(text) : {}; } catch { data = {}; }
+        resolve({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode, data });
+      });
+    });
+    req.on('error', reject);
+    req.setTimeout(30000, () => req.destroy(new Error('efi timeout')));
+    if (body) req.write(body);
+    req.end();
+  });
+}
+let efiTokenCache = { token: '', exp: 0 };
+async function efiToken(env) {
+  if (efiTokenCache.token && efiTokenCache.exp > Date.now() + 60000) return efiTokenCache.token;
+  const basic = Buffer.from(env.EFI_CLIENT_ID + ':' + env.EFI_CLIENT_SECRET).toString('base64');
+  const res = await efiRequest(env, '/oauth/token', {
+    method: 'POST',
+    headers: { authorization: 'Basic ' + basic, 'content-type': 'application/json' },
+    body: JSON.stringify({ grant_type: 'client_credentials' }),
+  });
+  if (!res.ok) throw new Error('efi auth ' + res.status);
+  efiTokenCache = { token: res.data.access_token, exp: Date.now() + (res.data.expires_in || 3600) * 1000 };
+  return res.data.access_token;
+}
+async function efiJson(env, path, init = {}) {
+  const token = await efiToken(env);
+  const res = await efiRequest(env, path, {
+    ...init, headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json', ...(init.headers || {}) },
+  });
+  if (!res.ok) throw new Error('efi ' + res.status + ' ' + (res.data.nome || res.data.error || ''));
+  return res.data;
+}
+
+// ---------- Regras de negócio (mesmas do cloudflare-worker) ----------
+async function createCharge(env, orderId) {
+  const order = await fsGet(env, 'orders', orderId);
+  if (!order) return { status: 404, body: { error: 'pedido nao encontrado' } };
+  if (order.paymentChannel !== 'aplicativo' || order.payment !== 'Pix pelo aplicativo (QR Code)')
+    return { status: 409, body: { error: 'pedido nao e Pix pelo aplicativo' } };
+  if (order.status === 'cancelado') return { status: 409, body: { error: 'pedido cancelado' } };
+  if (order.paymentStatus === 'pago') return { status: 200, body: { paymentStatus: 'pago' } };
+  const cents = order.paymentAmountCents || order.totalCents;
+  if (cents !== order.totalCents) return { status: 409, body: { error: 'valor divergente' } };
+  if (order.paymentCopyPaste && order.paymentStatus === 'aguardando-pagamento' &&
+      order.paymentExpiresAt && new Date(order.paymentExpiresAt) > new Date())
+    return { status: 200, body: { paymentStatus: 'aguardando-pagamento', copyPaste: order.paymentCopyPaste } };
+
+  const txid = txidForOrder(orderId);
+  const cob = await efiJson(env, '/v2/cob/' + txid, {
+    method: 'PUT',
+    body: JSON.stringify({
+      calendario: { expiracao: 3600 },
+      valor: { original: centsToAmount(cents) },
+      chave: env.EFI_PIX_KEY,
+      solicitacaoPagador: 'Pedido Vendamigo ' + orderId.slice(0, 6).toUpperCase(),
+    }),
+  });
+  const qr = await efiJson(env, `/v2/loc/${cob.loc.id}/qrcode`);
+  const fields = {
+    paymentStatus: 'aguardando-pagamento', paymentChargeId: txid,
+    paymentQrCode: qr.imagemQrcode || '', paymentCopyPaste: qr.qrcode || '',
+    paymentExpiresAt: new Date(Date.now() + 3600 * 1000), paymentUpdatedAt: new Date(), updatedAt: new Date(),
+  };
+  await fsCommit(env, [
+    { coll: 'orders', id: orderId, fields },
+    { coll: 'orderTracking', id: orderId, fields },
+  ]);
+  return { status: 200, body: { paymentStatus: 'aguardando-pagamento', copyPaste: fields.paymentCopyPaste } };
+}
+
+async function getStatus(env, orderId) {
+  const order = (await fsGet(env, 'orderTracking', orderId)) || (await fsGet(env, 'orders', orderId));
+  if (!order) return { status: 404, body: { error: 'pedido nao encontrado' } };
+  return {
+    status: 200,
+    body: {
+      paymentStatus: order.paymentStatus || 'aguardando-provedor',
+      copyPaste: order.paymentStatus === 'aguardando-pagamento' ? (order.paymentCopyPaste || '') : '',
+      paymentExpiresAt: order.paymentExpiresAt || null,
+    },
+  };
+}
+
+async function markPaid(env, txid) {
+  // Reconsulta na Efí: nunca confiar só no corpo do webhook.
+  const cob = await efiJson(env, '/v2/cob/' + encodeURIComponent(txid));
+  if (cob.status !== 'CONCLUIDA') return { ignored: 'status ' + cob.status };
+  if (cob.chave !== env.EFI_PIX_KEY) return { ignored: 'chave divergente' };
+  const orders = await fsQueryEquals(env, 'orders', 'paymentChargeId', txid);
+  if (!orders.length) return { ignored: 'pedido nao encontrado' };
+  const order = orders[0];
+  if (amountToCents(cob.valor?.original) !== (order.paymentAmountCents || order.totalCents))
+    return { ignored: 'valor divergente' };
+  if (order.paymentStatus === 'pago') return { ok: true, duplicate: true };
+  if (order.status === 'cancelado') return { ignored: 'pedido cancelado' };
+
+  const now = new Date();
+  const fields = { paymentStatus: 'pago', paymentUpdatedAt: now, updatedAt: now };
+  const writes = [];
+  if (order.hasDigital) {
+    const delivered = [];
+    for (const item of (order.items || []).filter(i => i.productType === 'digital')) {
+      const priv = await fsGet(env, 'productDigitalPrivate', item.productId);
+      if (!priv || priv.companyId !== order.companyId || (!priv.contentUrl && !priv.accessInstructions))
+        return { ignored: 'conteudo digital incompleto' };
+      delivered.push({ productId: item.productId, name: item.name, digitalKind: item.digitalKind || priv.digitalKind || 'ebook', contentUrl: priv.contentUrl || '', accessInstructions: priv.accessInstructions || '' });
+    }
+    const allDigital = !order.hasPhysical;
+    fields.digitalStatus = 'liberado'; fields.digitalReleasedAt = now;
+    fields.status = allDigital ? 'entregue' : (order.status === 'novo' ? 'confirmado' : order.status);
+    if (allDigital) fields.deliveredAt = now;
+    writes.push({ coll: 'digitalDeliveries', id: order.id, fields: { companyId: order.companyId, orderId: order.id, status: 'liberado', items: delivered, paymentConfirmedAt: now, releasedAt: now, updatedAt: now } });
+    if (order.status === 'novo') {
+      const shares = await fsQueryEquals(env, 'commissionShares', 'orderId', order.id);
+      for (const s of shares) writes.push({ coll: 'commissionShares', id: s.id, fields: { payoutStatus: 'pendente', dueAt: new Date(now.getTime() + 48 * 3600 * 1000), payoutStartedAt: now, updatedAt: now } });
+    }
+  }
+  writes.push({ coll: 'orders', id: order.id, fields }, { coll: 'orderTracking', id: order.id, fields });
+  await fsCommit(env, writes);
+  return { ok: true };
+}
+
+async function registerWebhook(env, baseUrl) {
+  const webhookUrl = baseUrl + '/webhook?hmac=' + webhookHmac(env.WEBHOOK_SECRET) + '&ignorar=';
+  await efiJson(env, '/v2/webhook/' + encodeURIComponent(env.EFI_PIX_KEY), {
+    method: 'PUT', headers: { 'x-skip-mtls-checking': 'true' }, body: JSON.stringify({ webhookUrl }),
+  });
+  return { ok: true };
+}
+
+// ---------- HTTP ----------
+function corsHeaders(req) {
+  const origin = req.headers.origin || '';
+  return ALLOWED_ORIGINS.includes(origin)
+    ? { 'access-control-allow-origin': origin, 'access-control-allow-methods': 'POST,GET,OPTIONS', 'access-control-allow-headers': 'content-type' }
+    : {};
+}
+function sendJson(req, res, status, body) {
+  res.writeHead(status, { 'content-type': 'application/json', ...corsHeaders(req) });
+  res.end(JSON.stringify(body));
+}
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', c => {
+      size += c.length;
+      if (size > MAX_BODY_BYTES) { reject(new Error('corpo grande demais')); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}); }
+      catch { resolve({}); }
+    });
+    req.on('error', reject);
+  });
+}
+
+export function createHandler(env = process.env, deps = {}) {
+  const doCreateCharge = deps.createCharge || (orderId => createCharge(env, orderId));
+  const doGetStatus = deps.getStatus || (orderId => getStatus(env, orderId));
+  const doMarkPaid = deps.markPaid || (txid => markPaid(env, txid));
+  const doRegisterWebhook = deps.registerWebhook || (baseUrl => registerWebhook(env, baseUrl));
+
+  return async (req, res) => {
+    const url = new URL(req.url || '/', 'http://localhost');
+    try {
+      if (req.method === 'OPTIONS') { res.writeHead(204, corsHeaders(req)); res.end(); return; }
+      if (url.pathname === '/health')
+        return sendJson(req, res, 200, { ok: true, env: env.EFI_ENV || 'homologacao', paymentsEnabled: env.PAYMENTS_ENABLED === 'true' });
+      if (env.PAYMENTS_ENABLED !== 'true') return sendJson(req, res, 503, { error: 'pagamentos desligados' });
+
+      if (req.method === 'POST' && url.pathname === '/charges') {
+        const { orderId } = await readJsonBody(req);
+        if (!orderId || typeof orderId !== 'string' || orderId.length > 100) return sendJson(req, res, 400, { error: 'orderId invalido' });
+        const r = await doCreateCharge(orderId);
+        return sendJson(req, res, r.status, r.body);
+      }
+      if (req.method === 'GET' && url.pathname === '/status') {
+        const orderId = url.searchParams.get('orderId') || '';
+        if (!orderId || orderId.length > 100) return sendJson(req, res, 400, { error: 'orderId invalido' });
+        const r = await doGetStatus(orderId);
+        return sendJson(req, res, r.status, r.body);
+      }
+      if (req.method === 'POST' && url.pathname === '/webhook') {
+        // URL cadastrada: /webhook?hmac=<hmac>&ignorar=  (a Efí chama ...&ignorar=/pix)
+        if (!env.WEBHOOK_SECRET || !timingSafeEqual(url.searchParams.get('hmac') || '', webhookHmac(env.WEBHOOK_SECRET)))
+          return sendJson(req, res, 404, { error: 'nao encontrado' });
+        const payload = await readJsonBody(req);
+        const results = [];
+        for (const pix of payload.pix || []) if (pix.txid) results.push(await doMarkPaid(pix.txid));
+        return sendJson(req, res, 200, { ok: true, results: results.length });
+      }
+      if (req.method === 'POST' && url.pathname === '/admin/webhook') {
+        if (!env.ADMIN_TOKEN || !timingSafeEqual(req.headers.authorization || '', 'Bearer ' + env.ADMIN_TOKEN))
+          return sendJson(req, res, 401, { error: 'nao autorizado' });
+        const proto = req.headers['x-forwarded-proto'] || 'https';
+        const baseUrl = env.PUBLIC_BASE_URL || (proto + '://' + req.headers.host);
+        await doRegisterWebhook(baseUrl.replace(/\/$/, ''));
+        return sendJson(req, res, 200, { ok: true });
+      }
+      return sendJson(req, res, 404, { error: 'nao encontrado' });
+    } catch (err) {
+      console.error('erro', String(err.message || err).slice(0, 200));
+      if (!res.headersSent) sendJson(req, res, 502, { error: 'falha temporaria' });
+    }
+  };
+}
+
+export function createServer(env = process.env, deps = {}) {
+  return http.createServer(createHandler(env, deps));
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const port = Number(process.env.PORT || 10000);
+  createServer().listen(port, () => {
+    console.log('vendamigo-pagamentos ouvindo na porta ' + port +
+      ' (pagamentos ' + (process.env.PAYMENTS_ENABLED === 'true' ? 'LIGADOS' : 'desligados') + ')');
+  });
+}

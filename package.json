@@ -1,0 +1,1 @@
+{"engines":{"node":">=20"},"name":"vendamigo-pagamentos-render","private":true,"scripts":{"start":"node src/server.js","test":"node --test"},"type":"module"}
