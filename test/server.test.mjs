@@ -8,6 +8,7 @@ import {
   createServer, centsToAmount, amountToCents, txidForOrder,
   timingSafeEqual, toFsValue, fromFsValue, firstPemBlock, webhookHmac,
   configDiagnostics, ensureWebhookRegistered, webhookDiagnostics, getStatus, createCharge, lastChargeDiagnostics, classifyChargeError, splitCalculation, efiFavorecido,
+  markPaid, scheduleStorePayout, executeStorePayout, handleStorePayoutWebhook, payoutIdEnvioForOrder, lastPayoutDiagnostics,
 } from '../src/server.js';
 
 async function withServer(env, deps, fn) {
@@ -67,6 +68,7 @@ test('desligado por padrão: health ok, resto 503', async () => {
         efiTokenStatus: 0, efiTokenErrorKind: 'not_checked',
         webhookRegistered: false, webhookErrorKind: 'payments_disabled',
         lastChargeStatus: 0, lastChargeErrorKind: 'not_checked', lastChargeStage: '', lastChargeAt: null,
+        autoStorePayoutEnabled: false, lastPayoutStatus: 0, lastPayoutErrorKind: 'not_checked', lastPayoutAt: null,
       },
     });
     const c = await fetch(base + '/charges', { method: 'POST', body: '{"orderId":"x"}' });
@@ -148,6 +150,7 @@ test('diagnóstico das chaves: só booleanos, sem expor valor', async () => {
       efiTokenStatus: 0, efiTokenErrorKind: 'not_checked',
       webhookRegistered: false, webhookErrorKind: 'payments_disabled',
       lastChargeStatus: 0, lastChargeErrorKind: 'not_checked', lastChargeStage: '', lastChargeAt: null,
+        autoStorePayoutEnabled: false, lastPayoutStatus: 0, lastPayoutErrorKind: 'not_checked', lastPayoutAt: null,
     });
     assert.equal(JSON.stringify(ok).includes('falso'), false);
     // efiToken: só sim/não, sem token nem segredo no resultado.
@@ -394,4 +397,104 @@ test('charges: loja com conta Efí divide na hora; sem Pix marca falta', async (
   });
   assert.equal(r2.status, 200);
   assert.equal(saved2.splitStatus, 'falta-pix-loja');
+});
+
+const paidOrder = (extra = {}) => ({
+  id: 'pedido-repasse', companyId: 'loja1', status: 'novo', paymentStatus: 'pago',
+  totalCents: 10000, paymentAmountCents: 10000, companyShareCents: 8893,
+  commissionNetCents: 988, paymentFeeCents: 119, items: [], ...extra,
+});
+
+test('repasse loja: desligado não agenda nem envia; split não repassa de novo', async () => {
+  let commits = 0, sends = 0;
+  const deps = { fsCommit: async () => { commits++; }, efiJson: async () => { sends++; } };
+  const off = await scheduleStorePayout({ PAYMENTS_ENABLED: 'true' }, paidOrder(), deps);
+  assert.equal(off.skipped, 'disabled');
+  const split = await scheduleStorePayout(
+    { PAYMENTS_ENABLED: 'true', AUTO_STORE_PAYOUT_ENABLED: 'true' },
+    paidOrder({ splitStatus: 'dividido-na-hora' }), deps);
+  assert.equal(split.skipped, 'split');
+  assert.equal(commits, 0);
+  assert.equal(sends, 0);
+  assert.match(payoutIdEnvioForOrder('pedido-repasse'), /^[A-Za-z0-9]{1,35}$/);
+  assert.equal(payoutIdEnvioForOrder('pedido-repasse'), payoutIdEnvioForOrder('pedido-repasse'));
+});
+
+test('repasse loja: agenda ~1 min e envia uma vez a parte líquida da loja', async () => {
+  const env = { PAYMENTS_ENABLED: 'true', AUTO_STORE_PAYOUT_ENABLED: 'true', EFI_PIX_KEY: 'chave-plataforma' };
+  let order = paidOrder();
+  const sends = [];
+  let timerFn = null, timerMs = null;
+  const deps = {
+    fsGet: async coll => coll === 'companyPrivate' ? { storePixKey: 'loja@exemplo.com' } : order,
+    fsCommit: async writes => { order = { ...order, ...writes[0].fields }; },
+    setTimeout: (fn, ms) => { timerFn = fn; timerMs = ms; return { unref() {} }; },
+    efiJson: async (path, init = {}) => {
+      sends.push([path, JSON.parse(init.body)]);
+      return { status: 'EM_PROCESSAMENTO', e2eId: 'E123' };
+    },
+  };
+  const r = await scheduleStorePayout(env, order, deps);
+  assert.equal(r.scheduled, true);
+  assert.equal(r.cents, 8893);
+  assert.equal(timerMs, 60000);
+  assert.equal(order.storePayoutStatus, 'agendado');
+  // Agendar de novo não duplica.
+  const again = await scheduleStorePayout(env, order, deps);
+  assert.equal(again.skipped, 'ja_agendado');
+  timerFn();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0][0], '/v3/gn/pix/' + payoutIdEnvioForOrder('pedido-repasse'));
+  assert.equal(sends[0][1].valor, '88.93');
+  assert.equal(sends[0][1].favorecido.chave, 'loja@exemplo.com');
+  assert.equal(order.storePayoutStatus, 'enviado');
+  // Executar de novo não envia outra vez.
+  const dup = await executeStorePayout(env, 'pedido-repasse', deps);
+  assert.equal(dup.skipped, 'ja_enviado');
+  assert.equal(sends.length, 1);
+  // Webhook reconsulta na Efí e fecha como realizado.
+  const wh = await handleStorePayoutWebhook(env, order.storePayoutIdEnvio, {
+    ...deps,
+    fsQueryEquals: async () => [order],
+    efiJson: async () => ({ status: 'REALIZADO', valor: '88.93', endToEndId: 'E123' }),
+  });
+  assert.equal(wh.ok, true);
+  assert.equal(order.storePayoutStatus, 'realizado');
+  assert.equal(lastPayoutDiagnostics().lastPayoutErrorKind, 'realizado');
+});
+
+test('repasse loja: recusa por limite vira pendente manual, sem reenviar sozinho', async () => {
+  const env = { PAYMENTS_ENABLED: 'true', AUTO_STORE_PAYOUT_ENABLED: 'true', EFI_PIX_KEY: 'chave-plataforma' };
+  let order = paidOrder({ id: 'pedido-limite', storePayoutStatus: 'agendado', storePayoutCents: 8893 });
+  let sends = 0;
+  const deps = {
+    fsGet: async coll => coll === 'companyPrivate' ? { storePixKey: 'loja@exemplo.com' } : order,
+    fsCommit: async writes => { order = { ...order, ...writes[0].fields }; },
+    efiJson: async () => {
+      sends++;
+      const e = new Error('efi 422'); e.status = 422; e.efiNome = 'pagamento_negado'; throw e;
+    },
+  };
+  const r = await executeStorePayout(env, 'pedido-limite', deps);
+  assert.equal(r.ok, false);
+  assert.equal(r.kind, 'limit_or_denied');
+  assert.equal(order.storePayoutStatus, 'pendente-manual');
+  assert.equal(order.storePayoutErrorKind, 'limit_or_denied');
+  assert.equal(sends, 1);
+});
+
+test('markPaid agenda repasse só após pago confirmado', async () => {
+  const order = paidOrder({ paymentStatus: 'aguardando-pagamento', paymentChargeId: 'txid1' });
+  const scheduled = [];
+  const r = await markPaid({ EFI_PIX_KEY: 'chave-plataforma' }, 'txid1', {
+    efiJson: async () => ({ status: 'CONCLUIDA', chave: 'chave-plataforma', valor: { original: '100.00' } }),
+    fsQueryEquals: async () => [order],
+    fsGet: async () => null,
+    fsCommit: async () => {},
+    scheduleStorePayout: async o => { scheduled.push(o); return { scheduled: true }; },
+  });
+  assert.equal(r.ok, true);
+  assert.equal(scheduled.length, 1);
+  assert.equal(scheduled[0].paymentStatus, 'pago');
 });

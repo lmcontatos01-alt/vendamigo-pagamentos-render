@@ -86,3 +86,38 @@ Testar em homologação antes de ligar `PAYMENTS_ENABLED=true`.
 ## Diagnóstico da última cobrança
 
 O `/health` inclui `lastChargeStatus`, `lastChargeErrorKind`, `lastChargeStage` e `lastChargeAt`: só código HTTP, categoria genérica, etapa e hora da última tentativa de gerar Pix. Não expõe pedido, chave Pix, token, QR, copia-e-cola nem corpo/mensagem da Efí. Tentativa repetida do mesmo pedido reaproveita a cobrança existente na Efí (409 `txid_duplicado` não trava o cliente) e usa o `pixCopiaECola` da cobrança se o endpoint da imagem do QR falhar.
+
+## Repasse automático ao lojista (desligado por padrão)
+
+Pedido do dono em 2026-12-22: assim que o Pix da compra cair, em cerca de
+1 minuto a parte líquida da loja vai automaticamente para o Pix de
+recebimento cadastrado dela; só a comissão fica na plataforma.
+
+Estado: código pronto e **desligado** (`AUTO_STORE_PAYOUT_ENABLED=false`,
+`AUTO_STORE_PAYOUT_DELAY_SECONDS=60`). Ao confirmar o pagamento
+(`markPaid`, reconsultando a Efí), o servidor agenda o envio
+`PUT /v3/gn/pix/:idEnvio` com `idEnvio` determinístico por pedido, trava de
+status gravada antes de enviar, um envio por vez e status no pedido
+(`agendado` → `processando` → `enviado` → `realizado` pelo webhook
+reconsultado na Efí). Pedido já dividido por split (loja com conta Efí) não
+repassa de novo. Recusa clara (limite, escopo, chave inválida) cai para
+`pendente-manual` (saque diário/fila), sem reenviar sozinho; erro
+5xx/timeout fica `processando` para webhook/consulta pelo mesmo `idEnvio`.
+Comissão da rede não vai neste envio. Se o servidor dormir/reiniciar e o
+timer se perder, consultar o pedido pago com repasse vencido dispara o envio.
+
+**Limite da conta atual (documentação oficial Efí, conferida em
+2026-12-22):** envio Pix via API exige escopo `pix.send` (+
+`gn.pix.send.read` para consultar) e webhook na chave pagadora (já
+cadastrado). Limite diário pré-aprovado: **Efí Pro R$ 0,30** e Efí Empresas
+R$ 1,00, só para si mesmo ou contatos seguros; **alterar o limite de envio
+exige conta Efí Empresas**. Ou seja: na conta pessoa física atual o repasse
+automático de valor normal de venda será recusado por limite e cairá para
+manual. Para ligar de verdade: conta Efí Empresas (CNPJ) ou confirmação
+escrita da Efí de limite maior, escopos `pix.send`/`gn.pix.send.read` na
+aplicação Vendamigo em produção, e teste pequeno aprovado pelo dono antes
+de `AUTO_STORE_PAYOUT_ENABLED=true`. Tarifa publicada de envio Pix via API
+a confirmar no contrato da conta (comunidade Efí citou 1,19% com mínimo de
+R$ 0,50; a tabela oficial lista Pix grátis nas transferências e 1,19% no
+recebimento via API) — confirmar antes de ligar, pois tarifa de envio
+reduz o que sobra para a plataforma.

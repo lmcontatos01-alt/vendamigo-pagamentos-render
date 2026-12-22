@@ -21,6 +21,12 @@ services:
         value: homologacao
       - key: FIREBASE_PROJECT_ID
         value: agua-e-gas-pedidos
+      # Repasse automático ao lojista: DESLIGADO até aprovação + teste pequeno.
+      # Ligar exige escopo pix.send na Efí e limite de envio confirmado.
+      - key: AUTO_STORE_PAYOUT_ENABLED
+        value: "false"
+      - key: AUTO_STORE_PAYOUT_DELAY_SECONDS
+        value: "60"
       # Secretas — preencher no painel (placeholders, sem valor aqui)
       - key: EFI_CLIENT_ID
         sync: false

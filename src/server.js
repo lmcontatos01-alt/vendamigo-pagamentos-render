@@ -215,6 +215,8 @@ export async function configDiagnostics(env = process.env, deps = {}) {
     webhookRegistered: false,
     webhookErrorKind: 'not_checked',
     ...lastChargeDiagnostics(),
+    autoStorePayoutEnabled: env.AUTO_STORE_PAYOUT_ENABLED === 'true',
+    ...lastPayoutDiagnostics(),
   };
   Object.assign(out, webhookDiagnostics(env, deps));
   try {
@@ -546,6 +548,205 @@ export async function createCharge(env, orderId, deps = {}) {
   }
 }
 
+
+// ---------- Repasse automático ao lojista (DESLIGADO por padrão) ----------
+// Ao confirmar o Pix, agenda em ~1 minuto o envio da parte líquida da loja
+// para o Pix cadastrado dela (PUT /v3/gn/pix/:idEnvio, escopo pix.send).
+// Só liga com AUTO_STORE_PAYOUT_ENABLED=true, decisão separada do dono após
+// teste pequeno. Na conta Efí Pro o limite diário pré-aprovado de envio via
+// API é R$ 0,30 (só p/ si/contatos seguros) e alterar limite exige Efí
+// Empresas: recusa por limite/escopo cai para pendente manual (saque/fila),
+// sem travar a venda e sem tentar de novo sozinho. Comissão da rede NÃO vai
+// neste envio. idEnvio determinístico por pedido + status gravado antes de
+// enviar = nunca repassa duas vezes; pedido já dividido por split não entra.
+export function payoutIdEnvioForOrder(orderId) {
+  const hex = crypto.createHash('sha256').update('vendamigo-loja:' + orderId).digest('hex');
+  return ('VMLOJA' + hex).slice(0, 32);
+}
+export function storePayoutCents(order) {
+  const calc = splitCalculation(order);
+  if (calc) return calc.companyCents;
+  const company = Number(order?.companyShareCents);
+  const total = Number(order?.totalCents || 0);
+  return Number.isInteger(company) && company > 0 && company < total ? company : null;
+}
+let lastPayoutState = { lastPayoutStatus: 0, lastPayoutErrorKind: 'not_checked', lastPayoutAt: null };
+export function lastPayoutDiagnostics() { return { ...lastPayoutState }; }
+function recordPayout(status, kind) {
+  lastPayoutState = { lastPayoutStatus: status, lastPayoutErrorKind: kind, lastPayoutAt: new Date().toISOString() };
+}
+export function classifyPayoutError(err) {
+  const status = Number.isInteger(err?.status) ? err.status : 0;
+  const nome = String(err?.efiNome || '');
+  if (/limite|pagamento_negado|saldo/.test(nome)) return { status, kind: 'limit_or_denied' };
+  if (nome === 'chave_invalida') return { status, kind: 'invalid_pix_key' };
+  if (status === 403 || nome === 'acesso_negado') return { status, kind: 'forbidden_scope' };
+  if (status === 422) return { status, kind: 'limit_or_denied' };
+  if (status === 429) return { status, kind: 'rate_limited' };
+  const c = classifyEfiTokenError(err);
+  return { status: c.status, kind: c.kind };
+}
+const payoutTimers = new Map();
+let payoutQueue = Promise.resolve();
+function payoutDelayMs(env, deps) {
+  if (Number.isFinite(deps.delayMs)) return Math.max(0, deps.delayMs);
+  const sec = Number(env.AUTO_STORE_PAYOUT_DELAY_SECONDS || 60);
+  return (Number.isFinite(sec) && sec >= 0 && sec <= 3600 ? sec : 60) * 1000;
+}
+async function writePayoutFields(env, orderId, fields, deps) {
+  const commit = deps.fsCommit || (w => fsCommit(env, w));
+  await commit([
+    { coll: 'orders', id: orderId, fields },
+    { coll: 'orderTracking', id: orderId, fields },
+  ]);
+}
+export async function scheduleStorePayout(env, order, deps = {}) {
+  const orderId = order?.id;
+  if (!orderId) return { skipped: 'sem_pedido' };
+  if (order.splitStatus === 'dividido-na-hora') return { skipped: 'split' };
+  if (['agendado', 'processando', 'enviado', 'realizado'].includes(order.storePayoutStatus))
+    return { skipped: 'ja_' + order.storePayoutStatus };
+  if (env.PAYMENTS_ENABLED !== 'true' || env.AUTO_STORE_PAYOUT_ENABLED !== 'true') {
+    recordPayout(0, 'disabled');
+    return { skipped: 'disabled' };
+  }
+  const cents = storePayoutCents(order);
+  const read = deps.fsGet || ((coll, id) => fsGet(env, coll, id));
+  const priv = order.companyId ? await read('companyPrivate', order.companyId).catch(() => null) : null;
+  const now = new Date();
+  if (!cents || !priv?.storePixKey || /\s/.test(String(priv.storePixKey))) {
+    const fields = {
+      storePayoutStatus: 'pendente-manual',
+      storePayoutErrorKind: !cents ? 'sem_valor_loja' : 'falta-pix-loja',
+      storePayoutCents: cents || 0, storePayoutUpdatedAt: now, updatedAt: now,
+    };
+    await writePayoutFields(env, orderId, fields, deps).catch(() => {});
+    recordPayout(0, fields.storePayoutErrorKind);
+    return { skipped: fields.storePayoutErrorKind };
+  }
+  const delayMs = payoutDelayMs(env, deps);
+  const fields = {
+    storePayoutStatus: 'agendado',
+    storePayoutCents: cents,
+    storePayoutIdEnvio: payoutIdEnvioForOrder(orderId),
+    storePayoutScheduledAt: new Date(now.getTime() + delayMs),
+    storePayoutErrorKind: '',
+    storePayoutUpdatedAt: now, updatedAt: now,
+  };
+  await writePayoutFields(env, orderId, fields, deps);
+  recordPayout(200, 'scheduled');
+  if (!payoutTimers.has(orderId)) {
+    const run = deps.runPayout || (() => executeStorePayout(env, orderId, deps));
+    const timer = (deps.setTimeout || setTimeout)(() => {
+      payoutTimers.delete(orderId);
+      // Um envio por vez (recomendação Efí: esperar concluir o anterior).
+      payoutQueue = payoutQueue.then(run, run);
+    }, delayMs);
+    timer?.unref?.();
+    payoutTimers.set(orderId, timer);
+  }
+  return { scheduled: true, cents, delayMs };
+}
+export async function executeStorePayout(env, orderId, deps = {}) {
+  const read = deps.fsGet || ((coll, id) => fsGet(env, coll, id));
+  const efi = deps.efiJson || ((path, init) => efiJson(env, path, init));
+  const order = await read('orders', orderId);
+  if (!order || order.paymentStatus !== 'pago') return { skipped: 'nao_pago' };
+  if (order.splitStatus === 'dividido-na-hora') return { skipped: 'split' };
+  if (['processando', 'enviado', 'realizado'].includes(order.storePayoutStatus))
+    return { skipped: 'ja_' + order.storePayoutStatus };
+  if (env.PAYMENTS_ENABLED !== 'true' || env.AUTO_STORE_PAYOUT_ENABLED !== 'true')
+    return { skipped: 'disabled' };
+  const cents = Number(order.storePayoutCents) || storePayoutCents(order);
+  const priv = order.companyId ? await read('companyPrivate', order.companyId).catch(() => null) : null;
+  const now = new Date();
+  if (!cents || !priv?.storePixKey) {
+    const kind = !cents ? 'sem_valor_loja' : 'falta-pix-loja';
+    await writePayoutFields(env, orderId, {
+      storePayoutStatus: 'pendente-manual', storePayoutErrorKind: kind,
+      storePayoutUpdatedAt: now, updatedAt: now,
+    }, deps).catch(() => {});
+    recordPayout(0, kind);
+    return { skipped: kind };
+  }
+  const idEnvio = order.storePayoutIdEnvio || payoutIdEnvioForOrder(orderId);
+  // Trava gravada ANTES de enviar: queda/reinício não gera segundo envio;
+  // a consulta/webhook pelo idEnvio resolve o estado depois.
+  await writePayoutFields(env, orderId, {
+    storePayoutStatus: 'processando', storePayoutCents: cents,
+    storePayoutIdEnvio: idEnvio, storePayoutAttempts: Number(order.storePayoutAttempts || 0) + 1,
+    storePayoutUpdatedAt: now, updatedAt: now,
+  }, deps);
+  try {
+    const res = await efi('/v3/gn/pix/' + encodeURIComponent(idEnvio), {
+      method: 'PUT',
+      body: JSON.stringify({
+        valor: centsToAmount(cents),
+        pagador: { chave: env.EFI_PIX_KEY, infoPagador: 'Vendamigo repasse loja pedido ' + orderId.slice(0, 6).toUpperCase() },
+        favorecido: { chave: String(priv.storePixKey).trim() },
+      }),
+    });
+    const done = res.status === 'REALIZADO';
+    await writePayoutFields(env, orderId, {
+      storePayoutStatus: done ? 'realizado' : 'enviado',
+      storePayoutE2eId: String(res.e2eId || res.endToEndId || ''),
+      storePayoutErrorKind: '', storePayoutUpdatedAt: new Date(), updatedAt: new Date(),
+      ...(done ? { storePayoutPaidAt: new Date() } : {}),
+    }, deps);
+    recordPayout(201, done ? 'realizado' : 'enviado');
+    return { ok: true, status: done ? 'realizado' : 'enviado', cents };
+  } catch (err) {
+    const { status, kind } = classifyPayoutError(err);
+    // 5xx/timeout pode ter processado: mantém processando p/ webhook/consulta
+    // pelo mesmo idEnvio, nunca reenvia com id novo. Recusa clara (limite,
+    // escopo, chave) cai para saque manual/fila.
+    const uncertain = status === 0 || status >= 500;
+    await writePayoutFields(env, orderId, {
+      storePayoutStatus: uncertain ? 'processando' : 'pendente-manual',
+      storePayoutErrorKind: kind, storePayoutUpdatedAt: new Date(), updatedAt: new Date(),
+    }, deps).catch(() => {});
+    recordPayout(status, kind);
+    console.error('repasse loja', status, kind);
+    return { ok: false, kind, status };
+  }
+}
+// Webhook de Pix enviado (chave pagadora): não confiar só no corpo —
+// reconsulta o envio na Efí pelo idEnvio (escopo gn.pix.send.read).
+export async function handleStorePayoutWebhook(env, idEnvio, deps = {}) {
+  if (!idEnvio) return { ignored: 'sem idEnvio' };
+  const query = deps.fsQueryEquals || ((coll, field, value) => fsQueryEquals(env, coll, field, value));
+  const orders = await query('orders', 'storePayoutIdEnvio', idEnvio);
+  if (!orders.length) return { ignored: 'pedido nao encontrado' };
+  const order = orders[0];
+  if (order.storePayoutStatus === 'realizado') return { ok: true, duplicate: true };
+  const efi = deps.efiJson || ((path, init) => efiJson(env, path, init));
+  let sent;
+  try {
+    sent = await efi('/v2/gn/pix/enviados/id-envio/' + encodeURIComponent(idEnvio));
+  } catch { return { ignored: 'consulta falhou' }; }
+  const cents = Number(order.storePayoutCents) || storePayoutCents(order);
+  if (amountToCents(sent.valor) !== cents) return { ignored: 'valor divergente' };
+  const now = new Date();
+  if (sent.status === 'REALIZADO') {
+    await writePayoutFields(env, order.id, {
+      storePayoutStatus: 'realizado', storePayoutPaidAt: now,
+      storePayoutE2eId: String(sent.endToEndId || sent.e2eId || order.storePayoutE2eId || ''),
+      storePayoutErrorKind: '', storePayoutUpdatedAt: now, updatedAt: now,
+    }, deps);
+    recordPayout(200, 'realizado');
+    return { ok: true };
+  }
+  if (sent.status === 'NAO_REALIZADO') {
+    await writePayoutFields(env, order.id, {
+      storePayoutStatus: 'pendente-manual', storePayoutErrorKind: 'nao_realizado',
+      storePayoutUpdatedAt: now, updatedAt: now,
+    }, deps);
+    recordPayout(200, 'nao_realizado');
+    return { ok: true, manual: true };
+  }
+  return { ignored: 'status ' + String(sent.status || '') };
+}
+
 export async function getStatus(env, orderId, deps = {}) {
   const read = deps.fsGet || ((coll, id) => fsGet(env, coll, id));
   const readOrder = async () => (await read('orderTracking', orderId)) || (await read('orders', orderId));
@@ -582,6 +783,14 @@ export async function getStatus(env, orderId, deps = {}) {
       } catch { /* mantém aguardando; próxima consulta tenta de novo */ }
     }
   }
+  // Recuperação: servidor dormiu/reiniciou e o timer de ~1 min se perdeu;
+  // consultar o pedido pago com repasse agendado vencido dispara o envio
+  // (mesmo idEnvio, trava no status). Desligado: schedule não faz nada.
+  if (order.paymentStatus === 'pago' && order.storePayoutStatus === 'agendado' &&
+      order.storePayoutScheduledAt && new Date(order.storePayoutScheduledAt) <= new Date()) {
+    const run = deps.executeStorePayout || (() => executeStorePayout(env, orderId, deps));
+    payoutQueue = payoutQueue.then(run, run);
+  }
   return {
     status: 200,
     body: {
@@ -592,12 +801,16 @@ export async function getStatus(env, orderId, deps = {}) {
   };
 }
 
-async function markPaid(env, txid) {
+export async function markPaid(env, txid, deps = {}) {
+  const efi = deps.efiJson || ((path, init) => efiJson(env, path, init));
+  const read = deps.fsGet || ((coll, id) => fsGet(env, coll, id));
+  const query = deps.fsQueryEquals || ((coll, field, value) => fsQueryEquals(env, coll, field, value));
+  const commit = deps.fsCommit || (w => fsCommit(env, w));
   // Reconsulta na Efí: nunca confiar só no corpo do webhook.
-  const cob = await efiJson(env, '/v2/cob/' + encodeURIComponent(txid));
+  const cob = await efi('/v2/cob/' + encodeURIComponent(txid));
   if (cob.status !== 'CONCLUIDA') return { ignored: 'status ' + cob.status, cobStatus: cob.status || '' };
   if (cob.chave !== env.EFI_PIX_KEY) return { ignored: 'chave divergente' };
-  const orders = await fsQueryEquals(env, 'orders', 'paymentChargeId', txid);
+  const orders = await query('orders', 'paymentChargeId', txid);
   if (!orders.length) return { ignored: 'pedido nao encontrado' };
   const order = orders[0];
   if (amountToCents(cob.valor?.original) !== (order.paymentAmountCents || order.totalCents))
@@ -611,7 +824,7 @@ async function markPaid(env, txid) {
   if (order.hasDigital) {
     const delivered = [];
     for (const item of (order.items || []).filter(i => i.productType === 'digital')) {
-      const priv = await fsGet(env, 'productDigitalPrivate', item.productId);
+      const priv = await read('productDigitalPrivate', item.productId);
       if (!priv || priv.companyId !== order.companyId || (!priv.contentUrl && !priv.accessInstructions))
         return { ignored: 'conteudo digital incompleto' };
       delivered.push({ productId: item.productId, name: item.name, digitalKind: item.digitalKind || priv.digitalKind || 'ebook', contentUrl: priv.contentUrl || '', accessInstructions: priv.accessInstructions || '' });
@@ -622,7 +835,7 @@ async function markPaid(env, txid) {
     if (allDigital) fields.deliveredAt = now;
     writes.push({ coll: 'digitalDeliveries', id: order.id, fields: { companyId: order.companyId, orderId: order.id, status: 'liberado', items: delivered, paymentConfirmedAt: now, releasedAt: now, updatedAt: now } });
     if (order.status === 'novo') {
-      const shares = await fsQueryEquals(env, 'commissionShares', 'orderId', order.id);
+      const shares = await query('commissionShares', 'orderId', order.id);
       for (const s of shares) writes.push({ coll: 'commissionShares', id: s.id, fields: { payoutStatus: 'pendente', dueAt: new Date(now.getTime() + 48 * 3600 * 1000), payoutStartedAt: now, updatedAt: now } });
     }
   }
@@ -630,13 +843,18 @@ async function markPaid(env, txid) {
   if (!order.stockApplied) {
     fields.stockApplied = true;
     for (const item of (order.items || []).filter(i => i.productId)) {
-      const prod = await fsGet(env, 'products', item.productId).catch(() => null);
+      const prod = await read('products', item.productId).catch(() => null);
       if (prod && Number.isInteger(prod.stockQty))
         writes.push({ coll: 'products', id: item.productId, fields: { stockQty: Math.max(0, prod.stockQty - Number(item.qty || 0)), updatedAt: now } });
     }
   }
   writes.push({ coll: 'orders', id: order.id, fields }, { coll: 'orderTracking', id: order.id, fields });
-  await fsCommit(env, writes);
+  await commit(writes);
+  // Repasse ao lojista em ~1 min, só se a chave separada estiver ligada;
+  // desligado ou já dividido por split: não agenda nem envia nada.
+  try {
+    await (deps.scheduleStorePayout || (o => scheduleStorePayout(env, o, deps)))({ ...order, ...fields });
+  } catch (err) { console.error('agendar repasse', classifyPayoutError(err).kind); }
   return { ok: true };
 }
 
@@ -776,7 +994,12 @@ export function createHandler(env = process.env, deps = {}) {
           return sendJson(req, res, 404, { error: 'nao encontrado' });
         const payload = await readJsonBody(req);
         const results = [];
-        for (const pix of payload.pix || []) if (pix.txid) results.push(await doMarkPaid(pix.txid));
+        const doPayoutWebhook = deps.handleStorePayoutWebhook || (id => handleStorePayoutWebhook(env, id, deps));
+        for (const pix of payload.pix || []) {
+          const idEnvio = pix.gnExtras?.idEnvio || pix.idEnvio;
+          if (pix.tipo === 'SOLICITACAO' && idEnvio) results.push(await doPayoutWebhook(idEnvio));
+          else if (pix.txid) results.push(await doMarkPaid(pix.txid));
+        }
         return sendJson(req, res, 200, { ok: true, results: results.length });
       }
       if (req.method === 'POST' && url.pathname === '/admin/webhook') {
