@@ -166,8 +166,9 @@ fica para depois. Código pronto e **desligado**
   pedido pelo `charge_id` e reconsulta a cobrança. Status `paid` marca
   `liquidado` e só então inicia a fila de comissão de 48h; estorno/
   chargeback cancela comissão não paga. Comissão é calculada na aprovação
-  (taxa do cartão 3,49% dividida 90% empresa / 10% comissão; taxa do
-  provedor configurada sai da comissão toda), mas o prazo de 48h só começa
+  (comissão de 11% sobre produtos/serviços desde a v47; taxa do
+  provedor Pix 1,19%/cartão 3,49% sai de dentro da comissão, sem
+  cobrar duas vezes; loja recebe 89%), mas o prazo de 48h só começa
   na liquidação, salvo decisão futura do dono de adiantar do caixa.
 - Credenciais API Cobranças: `EFI_CARD_CLIENT_ID`/`EFI_CARD_CLIENT_SECRET`
   se existirem, senão `EFI_CLIENT_ID`/`EFI_CLIENT_SECRET` da mesma
