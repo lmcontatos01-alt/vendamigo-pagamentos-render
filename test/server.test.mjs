@@ -361,17 +361,17 @@ test('charges: chave Pix inválida vira categoria segura sem segredo', async () 
 });
 
 test('split: cálculo R$ 100 confere com as regras e favorecido exige conta Efí', () => {
-  // R$ 100 Pix 1,19%: loja 88,93; comissão líquida 9,88; taxa 1,19.
-  assert.deepEqual(splitCalculation({ totalCents: 10000, companyShareCents: 8893, commissionNetCents: 988, paymentFeeCents: 119 }),
-    { companyCents: 8893, platformCents: 1107, commissionNetCents: 988, feeCents: 119 });
-  assert.equal(splitCalculation({ totalCents: 10000, companyShareCents: 9000, commissionNetCents: 988, paymentFeeCents: 119 }), null);
+  // R$ 100 Pix 1,19%: loja 89,00; comissão líquida 9,81 (11% menos taxa do provedor); taxa 1,19.
+  assert.deepEqual(splitCalculation({ totalCents: 10000, companyShareCents: 8900, commissionNetCents: 981, paymentFeeCents: 119 }),
+    { companyCents: 8900, platformCents: 1100, commissionNetCents: 981, feeCents: 119 });
+  assert.equal(splitCalculation({ totalCents: 10000, companyShareCents: 9000, commissionNetCents: 981, paymentFeeCents: 119 }), null);
   assert.deepEqual(efiFavorecido({ efiDocumento: '12345678909', efiConta: '1234567' }), { cpf: '12345678909', conta: '1234567' });
   assert.equal(efiFavorecido({ storePixKey: 'loja@exemplo.com' }), null);
   assert.equal(efiFavorecido({ efiDocumento: '123', efiConta: '1234567' }), null);
 });
 
 test('charges: loja com conta Efí divide na hora; sem Pix marca falta', async () => {
-  const order = { companyId: 'loja1', paymentChannel: 'aplicativo', payment: 'Pix pelo aplicativo (QR Code)', status: 'novo', paymentStatus: 'aguardando-provedor', totalCents: 10000, paymentAmountCents: 10000, companyShareCents: 8893, commissionNetCents: 988, paymentFeeCents: 119 };
+  const order = { companyId: 'loja1', paymentChannel: 'aplicativo', payment: 'Pix pelo aplicativo (QR Code)', status: 'novo', paymentStatus: 'aguardando-provedor', totalCents: 10000, paymentAmountCents: 10000, companyShareCents: 8900, commissionNetCents: 981, paymentFeeCents: 119 };
   const calls = []; let saved = null;
   const r = await createCharge({ EFI_PIX_KEY: 'chave-teste' }, 'pedido-split', {
     fsGet: async coll => coll === 'companyPrivate' ? { storePixKey: 'loja@exemplo.com', efiDocumento: '12345678909', efiConta: '1234567' } : order,
@@ -385,11 +385,11 @@ test('charges: loja com conta Efí divide na hora; sem Pix marca falta', async (
   });
   assert.equal(r.status, 200);
   assert.equal(saved.splitStatus, 'dividido-na-hora');
-  assert.equal(saved.splitCompanyCents, 8893);
+  assert.equal(saved.splitCompanyCents, 8900);
   assert.ok(calls.some(c => c[1].includes('/vinculo/split123')));
   const cfg = JSON.parse(calls.find(c => c[1] === '/v2/gn/split/config')[2]);
-  assert.equal(cfg.split.repasses[0].valor, '88.93');
-  assert.equal(cfg.split.minhaParte.valor, '11.07');
+  assert.equal(cfg.split.repasses[0].valor, '89.00');
+  assert.equal(cfg.split.minhaParte.valor, '11.00');
   assert.equal(cfg.split.divisaoTarifa, 'assumir_total');
 
   let saved2 = null;
@@ -404,8 +404,8 @@ test('charges: loja com conta Efí divide na hora; sem Pix marca falta', async (
 
 const paidOrder = (extra = {}) => ({
   id: 'pedido-repasse', companyId: 'loja1', status: 'novo', paymentStatus: 'pago',
-  totalCents: 10000, paymentAmountCents: 10000, companyShareCents: 8893,
-  commissionNetCents: 988, paymentFeeCents: 119, items: [], ...extra,
+  totalCents: 10000, paymentAmountCents: 10000, companyShareCents: 8900,
+  commissionNetCents: 981, paymentFeeCents: 119, items: [], ...extra,
 });
 
 test('repasse loja: desligado não agenda nem envia; split não repassa de novo', async () => {
@@ -439,7 +439,7 @@ test('repasse loja: agenda ~1 min e envia uma vez a parte líquida da loja', asy
   };
   const r = await scheduleStorePayout(env, order, deps);
   assert.equal(r.scheduled, true);
-  assert.equal(r.cents, 8893);
+  assert.equal(r.cents, 8900);
   assert.equal(timerMs, 60000);
   assert.equal(order.storePayoutStatus, 'agendado');
   // Agendar de novo não duplica.
@@ -449,7 +449,7 @@ test('repasse loja: agenda ~1 min e envia uma vez a parte líquida da loja', asy
   await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(sends.length, 1);
   assert.equal(sends[0][0], '/v3/gn/pix/' + payoutIdEnvioForOrder('pedido-repasse'));
-  assert.equal(sends[0][1].valor, '88.93');
+  assert.equal(sends[0][1].valor, '89.00');
   assert.equal(sends[0][1].favorecido.chave, 'loja@exemplo.com');
   assert.equal(order.storePayoutStatus, 'enviado');
   // Executar de novo não envia outra vez.
@@ -460,7 +460,7 @@ test('repasse loja: agenda ~1 min e envia uma vez a parte líquida da loja', asy
   const wh = await handleStorePayoutWebhook(env, order.storePayoutIdEnvio, {
     ...deps,
     fsQueryEquals: async () => [order],
-    efiJson: async () => ({ status: 'REALIZADO', valor: '88.93', endToEndId: 'E123' }),
+    efiJson: async () => ({ status: 'REALIZADO', valor: '89.00', endToEndId: 'E123' }),
   });
   assert.equal(wh.ok, true);
   assert.equal(order.storePayoutStatus, 'realizado');
@@ -469,7 +469,7 @@ test('repasse loja: agenda ~1 min e envia uma vez a parte líquida da loja', asy
 
 test('repasse loja: recusa por limite vira pendente manual, sem reenviar sozinho', async () => {
   const env = { PAYMENTS_ENABLED: 'true', AUTO_STORE_PAYOUT_ENABLED: 'true', EFI_PIX_KEY: 'chave-plataforma' };
-  let order = paidOrder({ id: 'pedido-limite', storePayoutStatus: 'agendado', storePayoutCents: 8893 });
+  let order = paidOrder({ id: 'pedido-limite', storePayoutStatus: 'agendado', storePayoutCents: 8900 });
   let sends = 0;
   const deps = {
     fsGet: async coll => coll === 'companyPrivate' ? { storePixKey: 'loja@exemplo.com' } : order,
@@ -515,7 +515,7 @@ function cardOrder(extra = {}) {
     id: 'pedido-cartao', companyId: 'loja1', payment: 'Cartão pelo aplicativo', paymentChannel: 'aplicativo',
     paymentStatus: 'aguardando-provedor', status: 'novo', totalCents: 10000, paymentAmountCents: 10000,
     hasDigital: false, hasPhysical: true, items: [{ productId: 'p1', name: 'Cola', qty: 2 }],
-    companyShareCents: 8686, commissionNetCents: 965, ...extra,
+    companyShareCents: 8900, commissionNetCents: 751, ...extra,
   };
 }
 function cardDeps(order, efiImpl) {
@@ -638,4 +638,22 @@ test('liquidação paid inicia fila de 48h; notificação reconsulta a cobrança
   assert.equal(share.fields.payoutStatus, 'pendente');
   assert.ok(share.fields.dueAt instanceof Date);
   assert.match(cardNotificationHmac('segredo-teste'), /^[0-9a-f]{64}$/);
+});
+
+test('orçamento de serviço não aceito não gera cobrança Pix nem cartão', async () => {
+  const order = { paymentChannel: 'aplicativo', payment: 'Pix pelo aplicativo (QR Code)', status: 'novo', paymentStatus: 'aguardando-orcamento', quoteStatus: 'respondido', quoteAmountCents: 15000, totalCents: 0, paymentAmountCents: 0 };
+  let efiCalls = 0;
+  const r = await createCharge({ EFI_PIX_KEY: 'chave-teste' }, 'orcamento-teste', {
+    fsGet: async () => order,
+    fsCommit: async () => {},
+    efiJson: async () => { efiCalls++; throw new Error('não devia chamar'); },
+  });
+  assert.equal(r.status, 409);
+  assert.equal(r.body.errorKind, 'quote_not_accepted');
+  assert.equal(efiCalls, 0);
+  const card = cardDeps(cardOrder({ quoteStatus: 'pendente', paymentStatus: 'aguardando-orcamento', totalCents: 0 }), async () => { efiCalls++; throw new Error('não devia chamar'); });
+  const r2 = await createCardCharge(cardEnv, { ...cardInput, totalCents: 0 }, card.deps);
+  assert.equal(r2.status, 409);
+  assert.equal(r2.body.errorKind, 'quote_not_accepted');
+  assert.equal(efiCalls, 0);
 });
