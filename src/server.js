@@ -217,6 +217,9 @@ export async function configDiagnostics(env = process.env, deps = {}) {
     ...lastChargeDiagnostics(),
     autoStorePayoutEnabled: env.AUTO_STORE_PAYOUT_ENABLED === 'true',
     ...lastPayoutDiagnostics(),
+    cardPaymentsEnabled: cardEnabled(env),
+    efiAccountId: present(env.EFI_ACCOUNT_ID),
+    ...lastCardDiagnostics(),
   };
   Object.assign(out, webhookDiagnostics(env, deps));
   try {
@@ -795,6 +798,8 @@ export async function getStatus(env, orderId, deps = {}) {
     status: 200,
     body: {
       paymentStatus: order.paymentStatus || 'aguardando-provedor',
+      cardStatus: order.cardStatus || '',
+      settlementStatus: order.settlementStatus || '',
       copyPaste: order.paymentStatus === 'aguardando-pagamento' ? (order.paymentCopyPaste || '') : '',
       paymentExpiresAt: order.paymentExpiresAt || null,
     },
@@ -929,6 +934,388 @@ export async function ensureWebhookRegistered(env = process.env, deps = {}) {
   return webhookState.promise;
 }
 
+
+// ---------- Cartão de crédito digitado (DESLIGADO por padrão) ----------
+// Escolha do dono em 2026-12-22: cartão digitado no aplicativo, à vista 1x,
+// sem salvar cartão nesta etapa. O número/CVV nunca chegam aqui: a biblioteca
+// oficial da Efí tokeniza no navegador do cliente e o servidor recebe só
+// payment_token + tds_identifier + dados do titular exigidos pela Efí.
+// Só liga com CARD_PAYMENTS_ENABLED=true (além de PAYMENTS_ENABLED=true),
+// depois da ativação na Efí (conta Efí Pro, ramo de atividade, formulário de
+// utilização/limite de cartão não presente, API de Emissão de Cobranças na
+// aplicação Vendamigo em produção e homologação, Identificador de Conta em
+// EFI_ACCOUNT_ID) e de teste pequeno aprovado pelo dono. Credenciais da API
+// Cobranças: EFI_CARD_CLIENT_ID/EFI_CARD_CLIENT_SECRET se existirem, senão as
+// mesmas EFI_CLIENT_ID/EFI_CLIENT_SECRET da aplicação; ambiente
+// EFI_CARD_ENV (homologacao|producao), senão EFI_ENV. A API Cobranças usa
+// OAuth2 Basic (POST /v1/authorize), sem o certificado mTLS do Pix.
+// Aprovado != liquidado: crédito à vista liquida em até 31 dias; a comissão
+// é calculada na aprovação, mas a fila de 48h só começa na liquidação
+// (status paid), salvo decisão futura do dono de adiantar do caixa.
+const EFI_CARD_BASE = {
+  homologacao: 'https://cobrancas-h.api.efipay.com.br',
+  producao: 'https://cobrancas.api.efipay.com.br',
+};
+export function cardEnabled(env = process.env) {
+  return env.PAYMENTS_ENABLED === 'true' && env.CARD_PAYMENTS_ENABLED === 'true';
+}
+export function cardEnvironment(env = process.env) {
+  const v = env.EFI_CARD_ENV || env.EFI_ENV || 'homologacao';
+  return v === 'producao' ? 'producao' : 'homologacao';
+}
+export function cardConfig(env = process.env) {
+  if (!cardEnabled(env) || !present(env.EFI_ACCOUNT_ID))
+    return { enabled: false, environment: cardEnvironment(env) === 'producao' ? 'production' : 'sandbox' };
+  // O Identificador de Conta (payee_code) é público por desenho: vai no
+  // script de tokenização no navegador. Não é segredo.
+  return {
+    enabled: true,
+    accountId: String(env.EFI_ACCOUNT_ID).trim(),
+    environment: cardEnvironment(env) === 'producao' ? 'production' : 'sandbox',
+    installments: 1,
+  };
+}
+export function cardNotificationHmac(secret) {
+  return crypto.createHmac('sha256', String(secret || '')).update('vendamigo-card-notification').digest('hex');
+}
+let lastCardState = { lastCardStatus: 0, lastCardErrorKind: 'not_checked', lastCardAt: null };
+export function lastCardDiagnostics() { return { ...lastCardState }; }
+function recordCard(status, kind) {
+  lastCardState = { lastCardStatus: status, lastCardErrorKind: kind, lastCardAt: new Date().toISOString() };
+}
+export function classifyCardError(err) {
+  const status = Number.isInteger(err?.status) ? err.status : 0;
+  if (err?.cardKind) return { status, kind: err.cardKind };
+  if (status === 401) return { status, kind: 'unauthorized' };
+  if (status === 403) return { status, kind: 'forbidden_scope' };
+  if (status === 422 || status === 400) return { status, kind: 'bad_request' };
+  if (status === 429) return { status, kind: 'rate_limited' };
+  const c = classifyEfiTokenError(err);
+  return { status: c.status, kind: c.kind };
+}
+const digitsOnly = v => String(v || '').replace(/\D/g, '');
+export function validCpf(raw) {
+  const cpf = digitsOnly(raw);
+  if (!/^\d{11}$/.test(cpf) || /^(\d)\1{10}$/.test(cpf)) return false;
+  for (const len of [9, 10]) {
+    let sum = 0;
+    for (let i = 0; i < len; i++) sum += Number(cpf[i]) * (len + 1 - i);
+    const check = (sum * 10) % 11 % 10;
+    if (check !== Number(cpf[len])) return false;
+  }
+  return true;
+}
+// Só os dados do titular que a Efí exige; nada disso é gravado no Firestore.
+export function validateCardCustomer(customer) {
+  const c = customer || {};
+  const name = String(c.name || '').trim().slice(0, 100);
+  const cpf = digitsOnly(c.cpf);
+  const email = String(c.email || '').trim().slice(0, 120);
+  const phone = digitsOnly(c.phone || c.phone_number);
+  const birth = String(c.birth || '').trim();
+  const a = c.billingAddress || c.billing_address || c.address || {};
+  const address = {
+    street: String(a.street || '').trim().slice(0, 120),
+    number: String(a.number || '').trim().slice(0, 20),
+    neighborhood: String(a.neighborhood || '').trim().slice(0, 80),
+    zipcode: digitsOnly(a.zipcode || a.cep),
+    city: String(a.city || '').trim().slice(0, 80),
+    complement: String(a.complement || '').trim().slice(0, 80),
+    state: String(a.state || '').trim().toUpperCase().slice(0, 2),
+  };
+  if (name.length < 3 || !name.includes(' ')) return { error: 'nome do titular incompleto' };
+  if (!validCpf(cpf)) return { error: 'CPF do titular invalido' };
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return { error: 'e-mail do titular invalido' };
+  if (!/^\d{10,11}$/.test(phone)) return { error: 'telefone do titular invalido' };
+  if (birth && !/^\d{4}-\d{2}-\d{2}$/.test(birth)) return { error: 'nascimento invalido' };
+  if (!address.street || !address.number || !address.neighborhood || !/^\d{8}$/.test(address.zipcode) ||
+      !address.city || !/^[A-Z]{2}$/.test(address.state)) return { error: 'endereco de cobranca incompleto' };
+  return {
+    customer: { name, cpf, email, phone_number: phone, ...(birth ? { birth } : {}), address },
+    billingAddress: address,
+  };
+}
+let efiCardTokenCache = { key: '', token: '', exp: 0 };
+async function efiCardToken(env, deps = {}) {
+  const id = env.EFI_CARD_CLIENT_ID || env.EFI_CLIENT_ID || '';
+  const secret = env.EFI_CARD_CLIENT_SECRET || env.EFI_CLIENT_SECRET || '';
+  const key = cardEnvironment(env) + ':' + crypto.createHash('sha256').update(id).digest('hex');
+  if (efiCardTokenCache.key === key && efiCardTokenCache.token && efiCardTokenCache.exp > Date.now() + 60000)
+    return efiCardTokenCache.token;
+  const doFetch = deps.fetch || fetch;
+  const res = await doFetch(EFI_CARD_BASE[cardEnvironment(env)] + '/v1/authorize', {
+    method: 'POST',
+    headers: {
+      authorization: 'Basic ' + Buffer.from(id + ':' + secret).toString('base64'),
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({ grant_type: 'client_credentials' }),
+    signal: AbortSignal.timeout(15000),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.access_token) {
+    const err = new Error('efi cobrancas auth'); err.status = res.status; throw err;
+  }
+  efiCardTokenCache = { key, token: data.access_token, exp: Date.now() + (data.expires_in || 3600) * 1000 };
+  return data.access_token;
+}
+async function efiCardJson(env, path, init = {}, deps = {}) {
+  const token = await efiCardToken(env, deps);
+  const doFetch = deps.fetch || fetch;
+  const res = await doFetch(EFI_CARD_BASE[cardEnvironment(env)] + path, {
+    method: init.method || 'GET',
+    headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+    body: init.body || undefined,
+    signal: AbortSignal.timeout(20000),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    // Nunca repassar corpo/mensagem da Efí (pode trazer dado do cliente).
+    const err = new Error('efi cobrancas ' + res.status); err.status = res.status; throw err;
+  }
+  return data;
+}
+const normalizeCharge = data => (data && typeof data === 'object' && data.data && typeof data.data === 'object' && !Array.isArray(data.data)) ? data.data : (data || {});
+async function writeOrderFields(env, orderId, fields, deps) {
+  const commit = deps.fsCommit || (w => fsCommit(env, w));
+  await commit([
+    { coll: 'orders', id: orderId, fields },
+    { coll: 'orderTracking', id: orderId, fields },
+  ]);
+}
+// Aplica o estado da cobrança Efí ao pedido, sem duplicar: aprovado libera
+// digital e baixa estoque uma vez; liquidação (paid) inicia a fila de 48h.
+export async function applyCardCharge(env, order, chargeRaw, deps = {}) {
+  const charge = normalizeCharge(chargeRaw);
+  const status = String(charge.status || '');
+  const chargeId = String(charge.charge_id || charge.id || order.cardChargeId || '');
+  const total = Number(charge.total);
+  if (Number.isInteger(total) && total > 0 && total !== order.totalCents)
+    return { ignored: 'valor divergente', errorKind: 'amount_mismatch' };
+  const now = deps.now ? deps.now() : new Date();
+  const read = deps.fsGet || ((coll, id) => fsGet(env, coll, id));
+  const query = deps.fsQueryEquals || ((coll, field, value) => fsQueryEquals(env, coll, field, value));
+  const commit = deps.fsCommit || (w => fsCommit(env, w));
+  const base = {
+    cardChargeId: chargeId, cardStatus: status, cardInstallments: 1,
+    paymentChargeId: chargeId, paymentUpdatedAt: now, updatedAt: now,
+  };
+  if (status === 'approved' || status === 'paid') {
+    if (order.paymentStatus === 'pago' && status === 'approved' && order.settlementStatus === 'aguardando-liquidacao')
+      return { ok: true, duplicate: true, paymentStatus: 'pago', cardStatus: status, settlementStatus: order.settlementStatus };
+    const settled = status === 'paid';
+    const fields = {
+      ...base, paymentStatus: 'pago',
+      settlementStatus: settled ? 'liquidado' : 'aguardando-liquidacao',
+      settlementExpectedAt: order.settlementExpectedAt || new Date(now.getTime() + 31 * 24 * 3600 * 1000),
+      ...(settled ? { settledAt: order.settledAt || now } : {}),
+    };
+    const writes = [];
+    const firstApproval = order.paymentStatus !== 'pago';
+    if (firstApproval && order.hasDigital && order.digitalStatus !== 'liberado') {
+      const delivered = [];
+      for (const item of (order.items || []).filter(i => i.productType === 'digital')) {
+        const priv = await read('productDigitalPrivate', item.productId);
+        if (!priv || priv.companyId !== order.companyId || (!priv.contentUrl && !priv.accessInstructions))
+          return { ignored: 'conteudo digital incompleto', errorKind: 'digital_incomplete' };
+        delivered.push({ productId: item.productId, name: item.name, digitalKind: item.digitalKind || priv.digitalKind || 'ebook', contentUrl: priv.contentUrl || '', accessInstructions: priv.accessInstructions || '' });
+      }
+      const allDigital = !order.hasPhysical;
+      fields.digitalStatus = 'liberado'; fields.digitalReleasedAt = now;
+      fields.status = allDigital ? 'entregue' : (order.status === 'novo' ? 'confirmado' : order.status);
+      if (allDigital) fields.deliveredAt = now;
+      writes.push({ coll: 'digitalDeliveries', id: order.id, fields: { companyId: order.companyId, orderId: order.id, status: 'liberado', items: delivered, paymentConfirmedAt: now, releasedAt: now, updatedAt: now } });
+    }
+    if (firstApproval && !order.stockApplied) {
+      fields.stockApplied = true;
+      for (const item of (order.items || []).filter(i => i.productId)) {
+        const prod = await read('products', item.productId).catch(() => null);
+        if (prod && Number.isInteger(prod.stockQty))
+          writes.push({ coll: 'products', id: item.productId, fields: { stockQty: Math.max(0, prod.stockQty - Number(item.qty || 0)), updatedAt: now } });
+      }
+    }
+    // Comissão: calculada na aprovação; 48h só depois da liquidação.
+    const shares = await query('commissionShares', 'orderId', order.id).catch(() => []);
+    for (const s of shares) {
+      if (s.paid || s.payoutStatus === 'paga' || s.payoutStatus === 'cancelada') continue;
+      if (settled) {
+        if (s.payoutStatus !== 'pendente' || !s.dueAt)
+          writes.push({ coll: 'commissionShares', id: s.id, fields: { payoutStatus: 'pendente', dueAt: new Date(now.getTime() + 48 * 3600 * 1000), payoutStartedAt: now, updatedAt: now } });
+      } else if (s.payoutStatus !== 'aguardando-liquidacao') {
+        writes.push({ coll: 'commissionShares', id: s.id, fields: { payoutStatus: 'aguardando-liquidacao', dueAt: null, payoutStartedAt: null, updatedAt: now } });
+      }
+    }
+    writes.push({ coll: 'orders', id: order.id, fields }, { coll: 'orderTracking', id: order.id, fields });
+    await commit(writes);
+    return { ok: true, paymentStatus: 'pago', cardStatus: status, settlementStatus: fields.settlementStatus, chargeId };
+  }
+  if (status === 'waiting') {
+    if (order.paymentStatus === 'pago') return { ok: true, duplicate: true, paymentStatus: 'pago' };
+    const fields = { ...base, paymentStatus: 'aguardando-autenticacao' };
+    await writeOrderFields(env, order.id, fields, deps);
+    return { ok: true, paymentStatus: 'aguardando-autenticacao', cardStatus: status, chargeId };
+  }
+  if (status === 'unpaid') {
+    if (order.paymentStatus === 'pago') return { ignored: 'ja pago' };
+    const fields = { ...base, paymentStatus: 'recusado' };
+    await writeOrderFields(env, order.id, fields, deps);
+    return { ok: true, paymentStatus: 'recusado', cardStatus: status, chargeId };
+  }
+  if (status === 'refunded' || status === 'chargeback') {
+    const fields = { ...base, paymentStatus: 'estornado', refundStatus: 'pendente', settlementStatus: 'estornado' };
+    const writes = [];
+    const shares = await query('commissionShares', 'orderId', order.id).catch(() => []);
+    for (const s of shares)
+      if (!s.paid && s.payoutStatus !== 'paga')
+        writes.push({ coll: 'commissionShares', id: s.id, fields: { payoutStatus: 'cancelada', dueAt: null, updatedAt: now } });
+    writes.push({ coll: 'orders', id: order.id, fields }, { coll: 'orderTracking', id: order.id, fields });
+    await commit(writes);
+    return { ok: true, paymentStatus: 'estornado', cardStatus: status, chargeId };
+  }
+  return { ignored: 'status ' + status };
+}
+const cardLocks = new Map();
+export async function createCardCharge(env, input = {}, deps = {}) {
+  if (!cardEnabled(env)) { recordCard(503, 'card_disabled'); return { status: 503, body: { error: 'cartao ainda nao ligado', errorKind: 'card_disabled' } }; }
+  const orderId = String(input.orderId || '');
+  if (!orderId || orderId.length > 100) return { status: 400, body: { error: 'orderId invalido', errorKind: 'bad_request' } };
+  if (cardLocks.has(orderId)) return { status: 409, body: { error: 'pagamento ja em andamento', errorKind: 'in_progress' } };
+  cardLocks.set(orderId, true);
+  try {
+    const read = deps.fsGet || ((coll, id) => fsGet(env, coll, id));
+    const efi = deps.efiCardJson || ((path, init) => efiCardJson(env, path, init, deps));
+    const order = await read('orders', orderId);
+    if (!order) { recordCard(404, 'order_not_found'); return { status: 404, body: { error: 'pedido nao encontrado', errorKind: 'order_not_found' } }; }
+    if (order.paymentChannel !== 'aplicativo' || order.payment !== 'Cartão pelo aplicativo')
+      return { status: 409, body: { error: 'pedido nao e cartao pelo aplicativo', errorKind: 'not_app_card' } };
+    if (order.status === 'cancelado') return { status: 409, body: { error: 'pedido cancelado', errorKind: 'order_cancelled' } };
+    if (order.paymentStatus === 'pago')
+      return { status: 200, body: { paymentStatus: 'pago', cardStatus: order.cardStatus || 'approved', settlementStatus: order.settlementStatus || '', duplicate: true } };
+    if (Number.isInteger(input.totalCents) && input.totalCents !== order.totalCents) {
+      recordCard(409, 'amount_mismatch');
+      return { status: 409, body: { error: 'valor divergente', errorKind: 'amount_mismatch' } };
+    }
+    // Repetição sem duplicar: cobrança aprovada/aguardando 3DS já existe.
+    if (order.cardChargeId && ['approved', 'waiting', 'paid'].includes(order.cardStatus)) {
+      const synced = await syncCardCharge(env, { ...order, id: orderId }, deps).catch(() => null);
+      const fresh = await read('orders', orderId).catch(() => order);
+      return { status: 200, body: { paymentStatus: fresh?.paymentStatus || order.paymentStatus, cardStatus: fresh?.cardStatus || order.cardStatus, settlementStatus: fresh?.settlementStatus || '', duplicate: true, ...(synced?.ignored ? { syncIgnored: synced.ignored } : {}) } };
+    }
+    const company = order.companyId ? await read('companies', order.companyId).catch(() => null) : null;
+    if (!company || company.active !== true)
+      return { status: 409, body: { error: 'loja nao ativa', errorKind: 'store_inactive' } };
+    const paymentToken = String(input.paymentToken || '').trim();
+    const tdsIdentifier = String(input.tdsIdentifier || '').trim();
+    if (!/^[A-Za-z0-9_-]{16,200}$/.test(paymentToken) || !/^[A-Za-z0-9_-]{8,100}$/.test(tdsIdentifier))
+      return { status: 400, body: { error: 'token do cartao invalido', errorKind: 'bad_request' } };
+    const checked = validateCardCustomer(input.customer);
+    if (checked.error) return { status: 400, body: { error: checked.error, errorKind: 'bad_request' } };
+    let callback = 'https://agua-e-gas-pedidos.firebaseapp.com/?v=41&pedido=' + encodeURIComponent(orderId);
+    try {
+      const u = new URL(String(input.challengeCallbackUrl || ''));
+      if (ALLOWED_ORIGINS.includes(u.origin)) callback = u.href;
+    } catch { /* usa o padrão */ }
+    let notificationUrl = '';
+    try {
+      const u = new URL(env.PUBLIC_BASE_URL || '');
+      if (u.protocol === 'https:' && present(env.WEBHOOK_SECRET))
+        notificationUrl = env.PUBLIC_BASE_URL.replace(/\/$/, '') + '/card/notification?hmac=' + cardNotificationHmac(env.WEBHOOK_SECRET);
+    } catch { /* sem notificação; consulta resolve */ }
+    const payload = {
+      items: [{ name: 'Pedido Vendamigo ' + orderId.slice(0, 6).toUpperCase(), value: order.totalCents, amount: 1 }],
+      metadata: { custom_id: orderId, ...(notificationUrl ? { notification_url: notificationUrl } : {}) },
+      customer: checked.customer,
+      installments: 1,
+      billing_address: checked.billingAddress,
+      payment_token: paymentToken,
+      tds_info: { tds_identifier: tdsIdentifier, challenge_callback_url: callback },
+    };
+    const now = deps.now ? deps.now() : new Date();
+    const mask = String(input.cardMask || '').replace(/[^Xx*\d]/g, '').slice(0, 24);
+    const brand = String(input.brand || '').toLowerCase().replace(/[^a-z]/g, '').slice(0, 20);
+    await writeOrderFields(env, orderId, {
+      cardAttempts: Number(order.cardAttempts || 0) + 1,
+      cardMask: mask, cardBrand: brand, cardLast4: mask.replace(/\D/g, '').slice(-4),
+      paymentUpdatedAt: now, updatedAt: now,
+    }, deps);
+    let charge;
+    try {
+      charge = normalizeCharge(await efi('/v1/charge/card', { method: 'POST', body: JSON.stringify(payload) }));
+    } catch (err) {
+      const { status, kind } = classifyCardError(err);
+      recordCard(status, kind);
+      console.error('cartao', status, kind);
+      return { status: 502, body: { error: 'falha ao cobrar cartao', errorKind: kind } };
+    }
+    const applied = await applyCardCharge(env, { ...order, id: orderId }, charge, deps);
+    if (applied.ignored) {
+      recordCard(409, applied.errorKind || 'ignored');
+      return { status: 409, body: { error: applied.ignored, errorKind: applied.errorKind || 'ignored' } };
+    }
+    recordCard(200, 'none');
+    const challenge = charge.tds_challenge && typeof charge.tds_challenge === 'object'
+      ? {
+          ...(typeof charge.tds_challenge.html_template === 'string' ? { html_template: charge.tds_challenge.html_template } : {}),
+          ...(charge.tds_challenge.form_data ? { form_data: charge.tds_challenge.form_data } : {}),
+          ...(typeof charge.tds_challenge.action_url === 'string' ? { action_url: charge.tds_challenge.action_url } : {}),
+        }
+      : null;
+    return {
+      status: 200,
+      body: {
+        paymentStatus: applied.paymentStatus, cardStatus: applied.cardStatus,
+        settlementStatus: applied.settlementStatus || '',
+        ...(applied.paymentStatus === 'aguardando-autenticacao' && challenge ? { tdsChallenge: challenge } : {}),
+      },
+    };
+  } finally {
+    cardLocks.delete(orderId);
+  }
+}
+export async function syncCardCharge(env, order, deps = {}) {
+  if (!order?.cardChargeId) return { ignored: 'sem cobranca cartao' };
+  const efi = deps.efiCardJson || ((path, init) => efiCardJson(env, path, init, deps));
+  const charge = await efi('/v1/charge/' + encodeURIComponent(order.cardChargeId));
+  return applyCardCharge(env, order, charge, deps);
+}
+export async function getCardStatus(env, orderId, deps = {}) {
+  const read = deps.fsGet || ((coll, id) => fsGet(env, coll, id));
+  let order = (await read('orderTracking', orderId)) || (await read('orders', orderId));
+  if (!order) return { status: 404, body: { error: 'pedido nao encontrado' } };
+  order = { ...order, id: orderId };
+  // Não depender só da notificação: aguardando 3DS ou liquidação, reconsulta.
+  if (cardEnabled(env) && order.cardChargeId &&
+      (order.paymentStatus === 'aguardando-autenticacao' || order.settlementStatus === 'aguardando-liquidacao')) {
+    try { await syncCardCharge(env, order, deps); } catch { /* devolve estado atual */ }
+    const fresh = (await read('orderTracking', orderId)) || (await read('orders', orderId));
+    if (fresh) order = { ...fresh, id: orderId };
+  }
+  return {
+    status: 200,
+    body: {
+      paymentStatus: order.paymentStatus || 'aguardando-provedor',
+      cardStatus: order.cardStatus || '',
+      settlementStatus: order.settlementStatus || '',
+      cardMask: order.cardMask || '',
+    },
+  };
+}
+// Notificação da API Cobranças: corpo traz só um token; o servidor consulta
+// o histórico na Efí e reconsulta a cobrança antes de mudar o pedido.
+export async function handleCardNotification(env, token, deps = {}) {
+  if (!token || typeof token !== 'string' || token.length > 200) return { ignored: 'sem token' };
+  const efi = deps.efiCardJson || ((path, init) => efiCardJson(env, path, init, deps));
+  const query = deps.fsQueryEquals || ((coll, field, value) => fsQueryEquals(env, coll, field, value));
+  const history = normalizeCharge(await efi('/v1/notification/' + encodeURIComponent(token)));
+  const entries = Array.isArray(history) ? history : (Array.isArray(history?.data) ? history.data : []);
+  const last = entries[entries.length - 1] || {};
+  const chargeId = String(last.identifiers?.charge_id || last.charge_id || '');
+  if (!chargeId) return { ignored: 'sem charge_id' };
+  const orders = await query('orders', 'cardChargeId', chargeId);
+  if (!orders.length) return { ignored: 'pedido nao encontrado' };
+  return syncCardCharge(env, orders[0], deps);
+}
+
 // ---------- HTTP ----------
 function corsHeaders(req) {
   const origin = req.headers.origin || '';
@@ -950,8 +1337,12 @@ function readJsonBody(req) {
       chunks.push(c);
     });
     req.on('end', () => {
-      try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}); }
-      catch { resolve({}); }
+      const text = chunks.length ? Buffer.concat(chunks).toString('utf8') : '';
+      try { resolve(text ? JSON.parse(text) : {}); }
+      catch {
+        try { resolve(Object.fromEntries(new URLSearchParams(text))); }
+        catch { resolve({}); }
+      }
     });
     req.on('error', reject);
   });
@@ -962,6 +1353,9 @@ export function createHandler(env = process.env, deps = {}) {
   const doGetStatus = deps.getStatus || (orderId => getStatus(env, orderId));
   const doMarkPaid = deps.markPaid || (txid => markPaid(env, txid));
   const doRegisterWebhook = deps.registerWebhook || (baseUrl => registerWebhook(env, baseUrl));
+  const doCreateCardCharge = deps.createCardCharge || (input => createCardCharge(env, input, deps));
+  const doGetCardStatus = deps.getCardStatus || (orderId => getCardStatus(env, orderId, deps));
+  const doCardNotification = deps.handleCardNotification || (token => handleCardNotification(env, token, deps));
 
   return async (req, res) => {
     const url = new URL(req.url || '/', 'http://localhost');
@@ -974,7 +1368,27 @@ export function createHandler(env = process.env, deps = {}) {
         const config = deps.configDiagnostics ? await deps.configDiagnostics() : await configDiagnostics(env, deps);
         return sendJson(req, res, 200, { ok: true, env: env.EFI_ENV || 'homologacao', paymentsEnabled: env.PAYMENTS_ENABLED === 'true', config });
       }
+      if (req.method === 'GET' && url.pathname === '/card/config')
+        return sendJson(req, res, 200, cardConfig(env));
       if (env.PAYMENTS_ENABLED !== 'true') return sendJson(req, res, 503, { error: 'pagamentos desligados' });
+      if (req.method === 'POST' && url.pathname === '/card/charges') {
+        const input = await readJsonBody(req);
+        const r = await doCreateCardCharge(input);
+        return sendJson(req, res, r.status, r.body);
+      }
+      if (req.method === 'GET' && url.pathname === '/card/status') {
+        const orderId = url.searchParams.get('orderId') || '';
+        if (!orderId || orderId.length > 100) return sendJson(req, res, 400, { error: 'orderId invalido' });
+        const r = await doGetCardStatus(orderId);
+        return sendJson(req, res, r.status, r.body);
+      }
+      if (req.method === 'POST' && url.pathname === '/card/notification') {
+        if (!env.WEBHOOK_SECRET || !timingSafeEqual(url.searchParams.get('hmac') || '', cardNotificationHmac(env.WEBHOOK_SECRET)))
+          return sendJson(req, res, 404, { error: 'nao encontrado' });
+        const payload = await readJsonBody(req);
+        const result = await doCardNotification(String(payload.notification || ''));
+        return sendJson(req, res, 200, { ok: true, ignored: result?.ignored || '' });
+      }
 
       if (req.method === 'POST' && url.pathname === '/charges') {
         const { orderId } = await readJsonBody(req);

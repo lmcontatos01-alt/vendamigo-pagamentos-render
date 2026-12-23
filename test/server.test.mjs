@@ -9,6 +9,7 @@ import {
   timingSafeEqual, toFsValue, fromFsValue, firstPemBlock, webhookHmac,
   configDiagnostics, ensureWebhookRegistered, webhookDiagnostics, getStatus, createCharge, lastChargeDiagnostics, classifyChargeError, splitCalculation, efiFavorecido,
   markPaid, scheduleStorePayout, executeStorePayout, handleStorePayoutWebhook, payoutIdEnvioForOrder, lastPayoutDiagnostics,
+  cardEnabled, cardConfig, cardNotificationHmac, validCpf, validateCardCustomer, createCardCharge, getCardStatus, handleCardNotification,
 } from '../src/server.js';
 
 async function withServer(env, deps, fn) {
@@ -69,6 +70,7 @@ test('desligado por padrão: health ok, resto 503', async () => {
         webhookRegistered: false, webhookErrorKind: 'payments_disabled',
         lastChargeStatus: 0, lastChargeErrorKind: 'not_checked', lastChargeStage: '', lastChargeAt: null,
         autoStorePayoutEnabled: false, lastPayoutStatus: 0, lastPayoutErrorKind: 'not_checked', lastPayoutAt: null,
+        cardPaymentsEnabled: false, efiAccountId: false, lastCardStatus: 0, lastCardErrorKind: 'not_checked', lastCardAt: null,
       },
     });
     const c = await fetch(base + '/charges', { method: 'POST', body: '{"orderId":"x"}' });
@@ -151,6 +153,7 @@ test('diagnóstico das chaves: só booleanos, sem expor valor', async () => {
       webhookRegistered: false, webhookErrorKind: 'payments_disabled',
       lastChargeStatus: 0, lastChargeErrorKind: 'not_checked', lastChargeStage: '', lastChargeAt: null,
         autoStorePayoutEnabled: false, lastPayoutStatus: 0, lastPayoutErrorKind: 'not_checked', lastPayoutAt: null,
+        cardPaymentsEnabled: false, efiAccountId: false, lastCardStatus: 0, lastCardErrorKind: 'not_checked', lastCardAt: null,
     });
     assert.equal(JSON.stringify(ok).includes('falso'), false);
     // efiToken: só sim/não, sem token nem segredo no resultado.
@@ -497,4 +500,142 @@ test('markPaid agenda repasse só após pago confirmado', async () => {
   assert.equal(r.ok, true);
   assert.equal(scheduled.length, 1);
   assert.equal(scheduled[0].paymentStatus, 'pago');
+});
+
+
+// ---------- Cartão digitado (desligado por padrão, Efí simulada) ----------
+const cardEnv = { PAYMENTS_ENABLED: 'true', CARD_PAYMENTS_ENABLED: 'true', EFI_ENV: 'homologacao', EFI_ACCOUNT_ID: 'conta-teste', WEBHOOK_SECRET: 'segredo-teste', PUBLIC_BASE_URL: 'https://exemplo.onrender.com' };
+const cardCustomer = {
+  name: 'Cliente Teste', cpf: '94271564656', email: 'cliente@exemplo.com', phone: '75999998888',
+  birth: '1990-01-01',
+  billingAddress: { street: 'Rua Teste', number: '10', neighborhood: 'Centro', zipcode: '44000000', city: 'Feira de Santana', state: 'BA' },
+};
+function cardOrder(extra = {}) {
+  return {
+    id: 'pedido-cartao', companyId: 'loja1', payment: 'Cartão pelo aplicativo', paymentChannel: 'aplicativo',
+    paymentStatus: 'aguardando-provedor', status: 'novo', totalCents: 10000, paymentAmountCents: 10000,
+    hasDigital: false, hasPhysical: true, items: [{ productId: 'p1', name: 'Cola', qty: 2 }],
+    companyShareCents: 8686, commissionNetCents: 965, ...extra,
+  };
+}
+function cardDeps(order, efiImpl) {
+  const state = { order: { ...order }, writes: [], efiCalls: [] };
+  const deps = {
+    fsGet: async (coll, id) => {
+      if (coll === 'orders' || coll === 'orderTracking') return state.order;
+      if (coll === 'companies') return { id, active: true, name: 'Loja Teste' };
+      if (coll === 'products') return { id, stockQty: 5 };
+      if (coll === 'productDigitalPrivate') return { companyId: 'loja1', digitalKind: 'ebook', contentUrl: 'https://exemplo.com/conteudo', accessInstructions: '' };
+      return null;
+    },
+    fsQueryEquals: async (coll) => coll === 'commissionShares'
+      ? [{ id: 'pedido-cartao_owner', orderId: 'pedido-cartao', payoutStatus: 'aguardando', paid: false }]
+      : [state.order],
+    fsCommit: async writes => {
+      state.writes.push(...writes);
+      for (const w of writes) if (w.coll === 'orders') Object.assign(state.order, w.fields);
+    },
+    efiCardJson: async (path, init) => { state.efiCalls.push({ path, init }); return efiImpl(path, init, state); },
+  };
+  return { state, deps };
+}
+const cardInput = { orderId: 'pedido-cartao', totalCents: 10000, paymentToken: 'token-teste-123456', tdsIdentifier: 'tds-teste-123', cardMask: 'XXXXXXXXXXXX3991', brand: 'visa', customer: cardCustomer };
+
+test('cartão desligado por padrão: config sem conta e cobrança 503', async () => {
+  assert.equal(cardEnabled({}), false);
+  assert.equal(cardEnabled({ PAYMENTS_ENABLED: 'true' }), false);
+  assert.deepEqual(cardConfig({ EFI_ACCOUNT_ID: 'conta-teste' }), { enabled: false, environment: 'sandbox' });
+  const r = await createCardCharge({ PAYMENTS_ENABLED: 'true' }, cardInput, {});
+  assert.equal(r.status, 503);
+  assert.equal(r.body.errorKind, 'card_disabled');
+  assert.equal(cardConfig(cardEnv).enabled, true);
+  assert.equal(cardConfig(cardEnv).installments, 1);
+});
+test('validação do titular: CPF com dígito verificador e endereço', () => {
+  assert.equal(validCpf('94271564656'), true);
+  assert.equal(validCpf('11111111111'), false);
+  assert.equal(validCpf('94271564657'), false);
+  assert.ok(validateCardCustomer(cardCustomer).customer);
+  assert.ok(validateCardCustomer({ ...cardCustomer, cpf: '123' }).error);
+  assert.ok(validateCardCustomer({ ...cardCustomer, billingAddress: { street: 'Rua' } }).error);
+});
+test('cartão aprovado 1x: pago, aguardando liquidação, estoque baixa, 48h só na liquidação', async () => {
+  const { state, deps } = cardDeps(cardOrder(), async () => ({ charge_id: 123, status: 'approved', total: 10000, installments: 1 }));
+  const r = await createCardCharge(cardEnv, cardInput, deps);
+  assert.equal(r.status, 200);
+  assert.equal(r.body.paymentStatus, 'pago');
+  assert.equal(r.body.settlementStatus, 'aguardando-liquidacao');
+  const payload = JSON.parse(state.efiCalls[0].init.body);
+  assert.equal(state.efiCalls[0].path, '/v1/charge/card');
+  assert.equal(payload.installments, 1);
+  assert.equal(payload.items[0].value, 10000);
+  assert.equal(payload.payment_token, 'token-teste-123456');
+  assert.ok(payload.tds_info.tds_identifier);
+  assert.ok(payload.metadata.notification_url.includes('/card/notification?hmac='));
+  assert.equal(JSON.stringify(payload).includes('3991'), false);
+  assert.equal(state.order.paymentStatus, 'pago');
+  assert.equal(state.order.cardLast4, '3991');
+  assert.ok(state.writes.some(w => w.coll === 'products' && w.fields.stockQty === 3));
+  const share = state.writes.find(w => w.coll === 'commissionShares');
+  assert.equal(share.fields.payoutStatus, 'aguardando-liquidacao');
+  assert.equal(share.fields.dueAt, null);
+  // Repetição: não cria outra cobrança na Efí.
+  const again = await createCardCharge(cardEnv, cardInput, deps);
+  assert.equal(again.body.duplicate, true);
+  assert.equal(state.efiCalls.filter(c => c.path === '/v1/charge/card').length, 1);
+});
+test('cartão aprovado libera digital; recusado não libera', async () => {
+  const digital = cardOrder({ hasDigital: true, hasPhysical: false, digitalStatus: 'aguardando-pagamento', items: [{ productId: 'd1', name: 'Ebook', qty: 1, productType: 'digital' }] });
+  const ok = cardDeps(digital, async () => ({ charge_id: 124, status: 'approved', total: 10000 }));
+  const r1 = await createCardCharge(cardEnv, cardInput, ok.deps);
+  assert.equal(r1.body.paymentStatus, 'pago');
+  assert.equal(ok.state.order.digitalStatus, 'liberado');
+  assert.ok(ok.state.writes.some(w => w.coll === 'digitalDeliveries'));
+  const no = cardDeps({ ...digital }, async () => ({ charge_id: 125, status: 'unpaid', total: 10000 }));
+  const r2 = await createCardCharge(cardEnv, cardInput, no.deps);
+  assert.equal(r2.body.paymentStatus, 'recusado');
+  assert.notEqual(no.state.order.digitalStatus, 'liberado');
+  assert.equal(no.state.writes.some(w => w.coll === 'digitalDeliveries'), false);
+});
+test('cartão 3DS waiting devolve desafio e status reconsulta até aprovar', async () => {
+  let chargeStatus = 'waiting';
+  const { state, deps } = cardDeps(cardOrder(), async path => path === '/v1/charge/card'
+    ? { charge_id: 126, status: 'waiting', total: 10000, tds_challenge: { html_template: '<html>desafio</html>' } }
+    : { data: { charge_id: 126, status: chargeStatus, total: 10000 } });
+  const r = await createCardCharge(cardEnv, cardInput, deps);
+  assert.equal(r.body.paymentStatus, 'aguardando-autenticacao');
+  assert.equal(r.body.tdsChallenge.html_template, '<html>desafio</html>');
+  chargeStatus = 'approved';
+  const st = await getCardStatus(cardEnv, 'pedido-cartao', deps);
+  assert.equal(st.body.paymentStatus, 'pago');
+  assert.equal(st.body.settlementStatus, 'aguardando-liquidacao');
+  assert.equal(state.order.paymentStatus, 'pago');
+});
+test('cartão total divergente e titular inválido não chamam a Efí', async () => {
+  const { state, deps } = cardDeps(cardOrder(), async () => ({ charge_id: 127, status: 'approved', total: 10000 }));
+  const r1 = await createCardCharge(cardEnv, { ...cardInput, totalCents: 9999 }, deps);
+  assert.equal(r1.status, 409);
+  assert.equal(r1.body.errorKind, 'amount_mismatch');
+  const r2 = await createCardCharge(cardEnv, { ...cardInput, customer: { ...cardCustomer, cpf: '11111111111' } }, deps);
+  assert.equal(r2.status, 400);
+  assert.equal(state.efiCalls.length, 0);
+  // Efí devolvendo total diferente também não marca pago.
+  const bad = cardDeps(cardOrder(), async () => ({ charge_id: 128, status: 'approved', total: 1 }));
+  const r3 = await createCardCharge(cardEnv, cardInput, bad.deps);
+  assert.equal(r3.status, 409);
+  assert.notEqual(bad.state.order.paymentStatus, 'pago');
+});
+test('liquidação paid inicia fila de 48h; notificação reconsulta a cobrança', async () => {
+  const order = cardOrder({ paymentStatus: 'pago', cardStatus: 'approved', cardChargeId: '129', settlementStatus: 'aguardando-liquidacao' });
+  const { state, deps } = cardDeps(order, async path => path.startsWith('/v1/notification/')
+    ? { data: [{ identifiers: { charge_id: 129 }, status: { current: 'paid' } }] }
+    : { data: { charge_id: 129, status: 'paid', total: 10000 } });
+  const r = await handleCardNotification(cardEnv, 'token-notificacao', deps);
+  assert.equal(r.paymentStatus, 'pago');
+  assert.equal(r.settlementStatus, 'liquidado');
+  assert.equal(state.order.settlementStatus, 'liquidado');
+  const share = state.writes.find(w => w.coll === 'commissionShares');
+  assert.equal(share.fields.payoutStatus, 'pendente');
+  assert.ok(share.fields.dueAt instanceof Date);
+  assert.match(cardNotificationHmac('segredo-teste'), /^[0-9a-f]{64}$/);
 });

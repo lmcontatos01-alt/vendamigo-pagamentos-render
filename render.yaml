@@ -27,6 +27,11 @@ services:
         value: "false"
       - key: AUTO_STORE_PAYOUT_DELAY_SECONDS
         value: "60"
+      # Cartão digitado: DESLIGADO até ativação na Efí + teste pequeno aprovado.
+      - key: CARD_PAYMENTS_ENABLED
+        value: "false"
+      - key: EFI_CARD_ENV
+        value: homologacao
       # Secretas — preencher no painel (placeholders, sem valor aqui)
       - key: EFI_CLIENT_ID
         sync: false
@@ -41,4 +46,7 @@ services:
       - key: FIREBASE_SERVICE_ACCOUNT_JSON
         sync: false
       - key: PUBLIC_BASE_URL
+        sync: false
+      # Identificador de Conta Efí (payee_code, público no script de tokenização)
+      - key: EFI_ACCOUNT_ID
         sync: false

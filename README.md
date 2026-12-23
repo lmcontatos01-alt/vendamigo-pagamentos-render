@@ -21,6 +21,8 @@ reaproveitando a mesma lógica de negócio. Node puro, **sem dependências**,
   mensagem da Efí, e `webhookRegistered`/`webhookErrorKind` (só sim/não e
   categoria genérica, sem URL, HMAC, chave Pix ou token) — o diagnóstico
   não cria cobrança nem movimenta dinheiro.
+  certificado/credenciais de produção com `EFI_ENV=homologacao` só se
+  resolve no acerto do ambiente e no teste pequeno aprovado.
 - `POST /charges` `{ orderId }` — valida pedido/valor no Firestore, cria a
   cobrança imediata na Efí (txid determinístico por pedido), grava QR e
   copia-e-cola em `orders` + `orderTracking`.
@@ -79,9 +81,20 @@ curl localhost:10000/health
 
 ## Estado
 
-Repositório público só com código, sem segredos. Os segredos e os Secret
-Files (`cert.pem`/`key.pem`) são cadastrados apenas no painel do Render.
-Testar em homologação antes de ligar `PAYMENTS_ENABLED=true`.
+Publicado no Render gratuito em 22/12/2026 (serviço
+`vendamigo-pagamentos-render`, código público sem segredo no GitHub
+`lmcontatos01-alt/vendamigo-pagamentos-render`), com `cert.pem`/`key.pem` e
+variáveis cadastrados por Lindomario direto no painel. App Vendamigo já
+chama `POST /charges`/`GET /status` deste servidor. Estado verificado em
+22/12/2026 às 14:58: `/health` ok, `EFI_ENV=producao`,
+`PAYMENTS_ENABLED=false`, todos os booleanos verdadeiros e `efiToken`
+verdadeiro (status 200), nenhum dinheiro movimentado. Próximo passo, com
+aprovação de Lindomario: trocar só `PAYMENTS_ENABLED` para `true` no
+Render e salvar com deploy — ao subir, o servidor cadastra o webhook na
+Efí sozinho (`webhookRegistered` no `/health`) — e fazer compra de teste
+pequena. O deploy automático do Render nem sempre dispara sozinho; se o
+`/health` não mostrar os campos novos, disparar Manual Deploy do último
+commit no painel.
 
 ## Diagnóstico da última cobrança
 
@@ -121,3 +134,57 @@ a confirmar no contrato da conta (comunidade Efí citou 1,19% com mínimo de
 R$ 0,50; a tabela oficial lista Pix grátis nas transferências e 1,19% no
 recebimento via API) — confirmar antes de ligar, pois tarifa de envio
 reduz o que sobra para a plataforma.
+
+
+## Cartão de crédito digitado (desligado por padrão)
+
+Escolha do dono em 2026-12-22: cartão digitado no aplicativo, à vista 1x,
+sem salvar cartão e sem parcelamento nesta etapa; aproximação/maquininha
+fica para depois. Código pronto e **desligado**
+(`CARD_PAYMENTS_ENABLED=false`, além de `PAYMENTS_ENABLED=true`).
+
+- `GET /card/config` — diz se o cartão está ligado; ligado, devolve o
+  Identificador de Conta (`EFI_ACCOUNT_ID`, payee_code público por desenho,
+  vai no script de tokenização) e o ambiente. Desligado, não devolve conta.
+- `POST /card/charges` `{ orderId, totalCents, paymentToken, tdsIdentifier,
+  cardMask, brand, customer }` — número/CVV nunca chegam ao servidor: a
+  biblioteca oficial da Efí tokeniza no navegador (`reuse:false`,
+  `enable3ds:true`, `totalValue` em centavos). Servidor confere pedido,
+  total e loja ativa no Firestore, valida titular (nome, CPF com dígito
+  verificador, e-mail, telefone, nascimento, endereço de cobrança — nada
+  disso é gravado) e cria `POST /v1/charge/card` com `installments:1`,
+  `metadata.custom_id=orderId`, `notification_url` com HMAC e `tds_info`.
+  Aprovado marca pago + `settlementStatus: aguardando-liquidacao`
+  (liquidação em até 31 dias), libera digital e baixa estoque uma vez;
+  `waiting` devolve o desafio 3DS (`tds_challenge`) para a tela e marca
+  `aguardando-autenticacao`; `unpaid` marca `recusado` e permite tentar
+  outro cartão. Repetição com cobrança aprovada/aguardando não cria outra.
+- `GET /card/status?orderId=...` — aguardando 3DS ou liquidação, reconsulta
+  `GET /v1/charge/:id` na Efí antes de responder.
+- `POST /card/notification?hmac=...` — notificação da API Cobranças traz só
+  um token; o servidor consulta `GET /v1/notification/:token`, acha o
+  pedido pelo `charge_id` e reconsulta a cobrança. Status `paid` marca
+  `liquidado` e só então inicia a fila de comissão de 48h; estorno/
+  chargeback cancela comissão não paga. Comissão é calculada na aprovação
+  (taxa do cartão 3,49% dividida 90% empresa / 10% comissão; taxa do
+  provedor configurada sai da comissão toda), mas o prazo de 48h só começa
+  na liquidação, salvo decisão futura do dono de adiantar do caixa.
+- Credenciais API Cobranças: `EFI_CARD_CLIENT_ID`/`EFI_CARD_CLIENT_SECRET`
+  se existirem, senão `EFI_CLIENT_ID`/`EFI_CLIENT_SECRET` da mesma
+  aplicação; ambiente `EFI_CARD_ENV` (`homologacao`|`producao`), senão
+  `EFI_ENV`. OAuth2 Basic em `POST /v1/authorize`
+  (`cobrancas.api.efipay.com.br` / `cobrancas-h.api.efipay.com.br`), sem o
+  certificado mTLS do Pix. `/health` ganha `cardPaymentsEnabled`,
+  `efiAccountId` (só sim/não) e diagnóstico seguro da última cobrança de
+  cartão, sem token, CPF ou corpo da Efí.
+
+Ativação que só o dono faz na Efí, um passo por vez: confirmar conta
+**Efí Pro** (sem CNPJ; se estiver Efí Para Você, mudar para Pro), cadastrar
+**ramo de atividade**, preencher o **formulário de utilização/reanálise de
+limite** de cartão não presente (análise de até 5 dias úteis), ativar a
+**API de Emissão de Cobranças** na aplicação Vendamigo em produção e
+homologação mantendo os escopos Pix, pegar o **Identificador de Conta**
+(API > Introdução) e cadastrar direto no Render (`EFI_ACCOUNT_ID`, sem
+mandar senha/chave secreta no chat). Depois: teste em homologação
+(aprovado/recusado/3DS), ligar `CARD_PAYMENTS_ENABLED=true` com aprovação
+dele e compra pequena no cartão dele digitado na tela do Vendamigo.
