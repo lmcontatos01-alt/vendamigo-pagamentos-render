@@ -2,6 +2,9 @@
 // Sem dependências. Segredos só por variáveis de ambiente / Secret Files do Render:
 // EFI_CLIENT_ID, EFI_CLIENT_SECRET, EFI_PIX_KEY, WEBHOOK_SECRET, ADMIN_TOKEN,
 // FIREBASE_SERVICE_ACCOUNT_JSON e arquivos /etc/secrets/cert.pem + /etc/secrets/key.pem.
+// Conta PJ separada: EFI_PJ_CLIENT_ID, EFI_PJ_CLIENT_SECRET, EFI_PJ_PIX_KEY e
+// Secret Files cert-pj.pem/key-pj.pem. EFI_ACTIVE_ACCOUNT=pf (padrão) ou pj
+// escolhe uma conta inteira; valor inválido volta para pf, nunca mistura.
 // Nenhum segredo fica no navegador, no código ou em log. PAYMENTS_ENABLED=false é o padrão.
 
 import http from 'node:http';
@@ -82,6 +85,57 @@ const b64url = input => Buffer.from(input).toString('base64url');
 // variáveis um JSON de conta de serviço válido DESTE projeto. Nunca aceita
 // outro projeto e nunca expõe nome/valor/id/e-mail: diagnóstico é só sim/não.
 const present = v => typeof v === 'string' && v.trim().length > 0;
+
+// Seleção única da conta Efí. Todos os caminhos Pix (certificado, token,
+// cobrança/consulta, webhook e repasse) leem daqui, para PF e PJ nunca se
+// misturarem. Sem EFI_ACTIVE_ACCOUNT, ou com valor diferente de pf/pj, vale
+// pf: a conta que já recebia continua recebendo até decisão explícita.
+export function efiAccountConfig(env = process.env) {
+  const requested = String(env.EFI_ACTIVE_ACCOUNT || 'pf').trim().toLowerCase();
+  const activeAccount = requested === 'pj' ? 'pj' : 'pf';
+  const accounts = {
+    pf: {
+      account: 'pf',
+      clientId: String(env.EFI_CLIENT_ID || '').trim(),
+      clientSecret: String(env.EFI_CLIENT_SECRET || '').trim(),
+      pixKey: String(env.EFI_PIX_KEY || '').trim(),
+      certPath: env.EFI_CERT_PATH || '/etc/secrets/cert.pem',
+      keyPath: env.EFI_KEY_PATH || '/etc/secrets/key.pem',
+    },
+    pj: {
+      account: 'pj',
+      clientId: String(env.EFI_PJ_CLIENT_ID || '').trim(),
+      clientSecret: String(env.EFI_PJ_CLIENT_SECRET || '').trim(),
+      pixKey: String(env.EFI_PJ_PIX_KEY || '').trim(),
+      certPath: env.EFI_PJ_CERT_PATH || '/etc/secrets/cert-pj.pem',
+      keyPath: env.EFI_PJ_KEY_PATH || '/etc/secrets/key-pj.pem',
+    },
+  };
+  return {
+    activeAccount,
+    activeAccountValid: requested === 'pf' || requested === 'pj',
+    active: accounts[activeAccount],
+    pf: accounts.pf,
+    pj: accounts.pj,
+  };
+}
+const pixKeyPresent = v => present(v) && !/\s/.test(String(v).trim());
+function inspectEfiCertificate(account) {
+  const out = { cert: false, key: false, match: false, validNow: false };
+  let cert = null, key = null;
+  try {
+    cert = new crypto.X509Certificate(firstPemBlock(fs.readFileSync(account.certPath, 'utf8')));
+    out.cert = true;
+    const now = Date.now();
+    out.validNow = Date.parse(cert.validFrom) <= now && now <= Date.parse(cert.validTo);
+  } catch { /* segue falso */ }
+  try {
+    key = crypto.createPrivateKey(firstPemBlock(fs.readFileSync(account.keyPath, 'utf8')));
+    out.key = true;
+  } catch { /* segue falso */ }
+  try { out.match = !!(cert && key && cert.checkPrivateKey(key)); } catch { out.match = false; }
+  return out;
+}
 function parseServiceAccountValue(value, project) {
   try {
     const sa = JSON.parse(value || '');
@@ -194,21 +248,36 @@ export function classifyEfiTokenError(err) {
     return { status: 0, kind: 'network' };
   return { status: 0, kind: 'unknown' };
 }
-let diagEfiTokenCache = { value: null, exp: 0 };
+const diagEfiTokenCache = new Map();
 export async function configDiagnostics(env = process.env, deps = {}) {
+  const accounts = efiAccountConfig(env);
+  const active = accounts.active;
+  const activeCert = inspectEfiCertificate(active);
+  const pjCert = inspectEfiCertificate(accounts.pj);
   const out = {
-    efiClientId: present(env.EFI_CLIENT_ID),
-    efiClientSecret: present(env.EFI_CLIENT_SECRET),
-    efiPixKey: present(env.EFI_PIX_KEY) && !/\s/.test(env.EFI_PIX_KEY.trim()),
+    efiActiveAccount: accounts.activeAccount,
+    efiActiveAccountValid: accounts.activeAccountValid,
+    efiClientId: present(active.clientId),
+    efiClientSecret: present(active.clientSecret),
+    efiPixKey: pixKeyPresent(active.pixKey),
+    efiPjClientId: present(accounts.pj.clientId),
+    efiPjClientSecret: present(accounts.pj.clientSecret),
+    efiPjPixKey: pixKeyPresent(accounts.pj.pixKey),
+    efiPjCert: pjCert.cert,
+    efiPjKey: pjCert.key,
+    efiPjCertKeyMatch: pjCert.match,
+    efiPjCertValidNow: pjCert.validNow,
+    efiPjConfigured: present(accounts.pj.clientId) && present(accounts.pj.clientSecret) &&
+      pixKeyPresent(accounts.pj.pixKey) && pjCert.cert && pjCert.key && pjCert.match && pjCert.validNow,
     webhookSecret: present(env.WEBHOOK_SECRET),
     adminToken: present(env.ADMIN_TOKEN),
     publicBaseUrl: false,
     firebaseServiceAccount: false,
     firebaseToken: false,
-    efiCert: false,
-    efiKey: false,
-    efiCertKeyMatch: false,
-    efiCertValidNow: false,
+    efiCert: activeCert.cert,
+    efiKey: activeCert.key,
+    efiCertKeyMatch: activeCert.match,
+    efiCertValidNow: activeCert.validNow,
     efiToken: false,
     efiTokenStatus: 0,
     efiTokenErrorKind: 'not_checked',
@@ -234,18 +303,9 @@ export async function configDiagnostics(env = process.env, deps = {}) {
       out.firebaseToken = !!token;
     } catch { out.firebaseToken = false; }
   }
-  let cert = null, key = null;
-  try {
-    cert = new crypto.X509Certificate(firstPemBlock(fs.readFileSync(env.EFI_CERT_PATH || '/etc/secrets/cert.pem', 'utf8')));
-    out.efiCert = true;
-    const now = Date.now();
-    out.efiCertValidNow = Date.parse(cert.validFrom) <= now && now <= Date.parse(cert.validTo);
-  } catch { /* segue falso */ }
-  try {
-    key = crypto.createPrivateKey(firstPemBlock(fs.readFileSync(env.EFI_KEY_PATH || '/etc/secrets/key.pem', 'utf8')));
-    out.efiKey = true;
-  } catch { /* segue falso */ }
-  try { out.efiCertKeyMatch = !!(cert && key && cert.checkPrivateKey(key)); } catch { out.efiCertKeyMatch = false; }
+  const diagCacheKey = [env.EFI_ENV || 'homologacao', active.account,
+    crypto.createHash('sha256').update(active.clientId + '\n' + active.certPath + '\n' + active.keyPath).digest('hex')].join('|');
+  const cachedDiag = diagEfiTokenCache.get(diagCacheKey);
   if (out.efiClientId && out.efiClientSecret && (deps.efiTokenCheck || (out.efiCert && out.efiKey && out.efiCertKeyMatch))) {
     if (deps.efiTokenCheck) {
       try {
@@ -256,8 +316,8 @@ export async function configDiagnostics(env = process.env, deps = {}) {
         out.efiToken = false;
         ({ status: out.efiTokenStatus, kind: out.efiTokenErrorKind } = classifyEfiTokenError(err));
       }
-    } else if (diagEfiTokenCache.value !== null && diagEfiTokenCache.exp > Date.now()) {
-      ({ efiToken: out.efiToken, efiTokenStatus: out.efiTokenStatus, efiTokenErrorKind: out.efiTokenErrorKind } = diagEfiTokenCache.value);
+    } else if (cachedDiag && cachedDiag.exp > Date.now()) {
+      ({ efiToken: out.efiToken, efiTokenStatus: out.efiTokenStatus, efiTokenErrorKind: out.efiTokenErrorKind } = cachedDiag.value);
     } else {
       try {
         out.efiToken = !!(await efiToken(env, 8000));
@@ -267,25 +327,26 @@ export async function configDiagnostics(env = process.env, deps = {}) {
         out.efiToken = false;
         ({ status: out.efiTokenStatus, kind: out.efiTokenErrorKind } = classifyEfiTokenError(err));
       }
-      diagEfiTokenCache = {
+      diagEfiTokenCache.set(diagCacheKey, {
         value: { efiToken: out.efiToken, efiTokenStatus: out.efiTokenStatus, efiTokenErrorKind: out.efiTokenErrorKind },
         exp: Date.now() + (out.efiToken ? 5 * 60 * 1000 : 60 * 1000),
-      };
+      });
     }
   }
   return out;
 }
 
 // ---------- Efí (mTLS de saída com https.Agent) ----------
-let efiAgent = null;
+const efiAgents = new Map();
 export function loadEfiAgent(env = process.env) {
-  if (efiAgent) return efiAgent;
-  const certPath = env.EFI_CERT_PATH || '/etc/secrets/cert.pem';
-  const keyPath = env.EFI_KEY_PATH || '/etc/secrets/key.pem';
-  const cert = firstPemBlock(fs.readFileSync(certPath, 'utf8'));
-  const key = firstPemBlock(fs.readFileSync(keyPath, 'utf8'));
-  efiAgent = new https.Agent({ cert, key, keepAlive: true });
-  return efiAgent;
+  const account = efiAccountConfig(env).active;
+  const cacheKey = [account.account, account.certPath, account.keyPath].join('|');
+  if (efiAgents.has(cacheKey)) return efiAgents.get(cacheKey);
+  const cert = firstPemBlock(fs.readFileSync(account.certPath, 'utf8'));
+  const key = firstPemBlock(fs.readFileSync(account.keyPath, 'utf8'));
+  const agent = new https.Agent({ cert, key, keepAlive: true });
+  efiAgents.set(cacheKey, agent);
+  return agent;
 }
 function efiRequest(env, path, init = {}) {
   const base = EFI_BASE[env.EFI_ENV || 'homologacao'];
@@ -317,10 +378,14 @@ function efiRequest(env, path, init = {}) {
     req.end();
   });
 }
-let efiTokenCache = { token: '', exp: 0 };
+const efiTokenCache = new Map();
 async function efiToken(env, timeoutMs) {
-  if (efiTokenCache.token && efiTokenCache.exp > Date.now() + 60000) return efiTokenCache.token;
-  const basic = Buffer.from(env.EFI_CLIENT_ID + ':' + env.EFI_CLIENT_SECRET).toString('base64');
+  const account = efiAccountConfig(env).active;
+  const cacheKey = [env.EFI_ENV || 'homologacao', account.account,
+    crypto.createHash('sha256').update(account.clientId).digest('hex')].join('|');
+  const cached = efiTokenCache.get(cacheKey);
+  if (cached?.token && cached.exp > Date.now() + 60000) return cached.token;
+  const basic = Buffer.from(account.clientId + ':' + account.clientSecret).toString('base64');
   const res = await efiRequest(env, '/oauth/token', {
     method: 'POST', timeoutMs,
     headers: { authorization: 'Basic ' + basic, 'content-type': 'application/json' },
@@ -331,7 +396,7 @@ async function efiToken(env, timeoutMs) {
     err.status = res.status;
     throw err;
   }
-  efiTokenCache = { token: res.data.access_token, exp: Date.now() + (res.data.expires_in || 3600) * 1000 };
+  efiTokenCache.set(cacheKey, { token: res.data.access_token, exp: Date.now() + (res.data.expires_in || 3600) * 1000 });
   return res.data.access_token;
 }
 async function efiJson(env, path, init = {}) {
@@ -422,6 +487,7 @@ export async function createCharge(env, orderId, deps = {}) {
       return { status: 409, body: { error: 'pedido nao e Pix pelo aplicativo', errorKind: 'not_app_pix' } };
     }
     if (order.status === 'cancelado') { recordCharge(409, 'order_cancelled', stage); return { status: 409, body: { error: 'pedido cancelado', errorKind: 'order_cancelled' } }; }
+    if (['pendente', 'respondido', 'recusado'].includes(order.quoteStatus)) { recordCharge(409, 'quote_not_accepted', stage); return { status: 409, body: { error: 'orçamento ainda não aceito pelo cliente', errorKind: 'quote_not_accepted' } }; }
     if (order.paymentStatus === 'pago') { recordCharge(200, 'none', 'done'); return { status: 200, body: { paymentStatus: 'pago' } }; }
     const cents = order.paymentAmountCents || order.totalCents;
     if (cents !== order.totalCents) { recordCharge(409, 'amount_mismatch', stage); return { status: 409, body: { error: 'valor divergente', errorKind: 'amount_mismatch' } }; }
@@ -442,7 +508,7 @@ export async function createCharge(env, orderId, deps = {}) {
       body: JSON.stringify({
         calendario: { expiracao: 3600 },
         valor: { original: centsToAmount(cents) },
-        chave: env.EFI_PIX_KEY,
+        chave: efiAccountConfig(env).active.pixKey,
         solicitacaoPagador: 'Pedido Vendamigo ' + orderId.slice(0, 6).toUpperCase(),
       }),
     });
@@ -466,7 +532,8 @@ export async function createCharge(env, orderId, deps = {}) {
       recordCharge(200, 'none', 'done');
       return { status: 200, body: { paymentStatus: 'pago' } };
     }
-    if (cob.chave && env.EFI_PIX_KEY && cob.chave !== env.EFI_PIX_KEY) {
+    const activePixKey = efiAccountConfig(env).active.pixKey;
+    if (cob.chave && activePixKey && cob.chave !== activePixKey) {
       const err = new Error('chave divergente'); err.chargeKind = 'invalid_pix_key'; throw err;
     }
     if (cob.valor?.original && amountToCents(cob.valor.original) !== cents) {
@@ -685,7 +752,7 @@ export async function executeStorePayout(env, orderId, deps = {}) {
       method: 'PUT',
       body: JSON.stringify({
         valor: centsToAmount(cents),
-        pagador: { chave: env.EFI_PIX_KEY, infoPagador: 'Vendamigo repasse loja pedido ' + orderId.slice(0, 6).toUpperCase() },
+        pagador: { chave: efiAccountConfig(env).active.pixKey, infoPagador: 'Vendamigo repasse loja pedido ' + orderId.slice(0, 6).toUpperCase() },
         favorecido: { chave: String(priv.storePixKey).trim() },
       }),
     });
@@ -814,7 +881,7 @@ export async function markPaid(env, txid, deps = {}) {
   // Reconsulta na Efí: nunca confiar só no corpo do webhook.
   const cob = await efi('/v2/cob/' + encodeURIComponent(txid));
   if (cob.status !== 'CONCLUIDA') return { ignored: 'status ' + cob.status, cobStatus: cob.status || '' };
-  if (cob.chave !== env.EFI_PIX_KEY) return { ignored: 'chave divergente' };
+  if (cob.chave !== efiAccountConfig(env).active.pixKey) return { ignored: 'chave divergente' };
   const orders = await query('orders', 'paymentChargeId', txid);
   if (!orders.length) return { ignored: 'pedido nao encontrado' };
   const order = orders[0];
@@ -865,7 +932,7 @@ export async function markPaid(env, txid, deps = {}) {
 
 async function registerWebhook(env, baseUrl) {
   const webhookUrl = baseUrl + '/webhook?hmac=' + webhookHmac(env.WEBHOOK_SECRET) + '&ignorar=';
-  await efiJson(env, '/v2/webhook/' + encodeURIComponent(env.EFI_PIX_KEY), {
+  await efiJson(env, '/v2/webhook/' + encodeURIComponent(efiAccountConfig(env).active.pixKey), {
     method: 'PUT', headers: { 'x-skip-mtls-checking': 'true' }, body: JSON.stringify({ webhookUrl }),
   });
   return { ok: true };
@@ -880,9 +947,10 @@ async function registerWebhook(env, baseUrl) {
 // Com pagamentos desligados, não cadastra nada.
 let webhookState = { key: '', registered: false, errorKind: 'not_checked', promise: null, lastAttemptAt: 0 };
 function webhookStateKey(env) {
+  const account = efiAccountConfig(env).active;
   const fingerprint = crypto.createHash('sha256')
-    .update(String(env.WEBHOOK_SECRET || '') + '\n' + String(env.EFI_PIX_KEY || '')).digest('hex');
-  return [env.EFI_ENV || 'homologacao', env.PUBLIC_BASE_URL || '', fingerprint].join('|');
+    .update(String(env.WEBHOOK_SECRET || '') + '\n' + account.pixKey).digest('hex');
+  return [env.EFI_ENV || 'homologacao', account.account, env.PUBLIC_BASE_URL || '', fingerprint].join('|');
 }
 export function webhookDiagnostics(env = process.env, deps = {}) {
   if (deps.webhookState) {
@@ -911,7 +979,7 @@ export async function ensureWebhookRegistered(env = process.env, deps = {}) {
     const u = new URL(env.PUBLIC_BASE_URL || '');
     if (u.protocol === 'https:' && u.hostname) baseUrl = env.PUBLIC_BASE_URL.replace(/\/$/, '');
   } catch { /* segue sem base */ }
-  if (!baseUrl || !present(env.WEBHOOK_SECRET) || !present(env.EFI_PIX_KEY) || /\s/.test(env.EFI_PIX_KEY.trim())) {
+  if (!baseUrl || !present(env.WEBHOOK_SECRET) || !pixKeyPresent(efiAccountConfig(env).active.pixKey)) {
     webhookState.errorKind = 'config_missing';
     webhookState.lastAttemptAt = Date.now();
     return webhookDiagnostics(env, deps);
@@ -1037,8 +1105,9 @@ export function validateCardCustomer(customer) {
 }
 let efiCardTokenCache = { key: '', token: '', exp: 0 };
 async function efiCardToken(env, deps = {}) {
-  const id = env.EFI_CARD_CLIENT_ID || env.EFI_CLIENT_ID || '';
-  const secret = env.EFI_CARD_CLIENT_SECRET || env.EFI_CLIENT_SECRET || '';
+  const account = efiAccountConfig(env).active;
+  const id = env.EFI_CARD_CLIENT_ID || account.clientId || '';
+  const secret = env.EFI_CARD_CLIENT_SECRET || account.clientSecret || '';
   const key = cardEnvironment(env) + ':' + crypto.createHash('sha256').update(id).digest('hex');
   if (efiCardTokenCache.key === key && efiCardTokenCache.token && efiCardTokenCache.exp > Date.now() + 60000)
     return efiCardTokenCache.token;
@@ -1189,6 +1258,7 @@ export async function createCardCharge(env, input = {}, deps = {}) {
     if (order.paymentChannel !== 'aplicativo' || order.payment !== 'Cartão pelo aplicativo')
       return { status: 409, body: { error: 'pedido nao e cartao pelo aplicativo', errorKind: 'not_app_card' } };
     if (order.status === 'cancelado') return { status: 409, body: { error: 'pedido cancelado', errorKind: 'order_cancelled' } };
+    if (['pendente', 'respondido', 'recusado'].includes(order.quoteStatus)) return { status: 409, body: { error: 'orçamento ainda não aceito pelo cliente', errorKind: 'quote_not_accepted' } };
     if (order.paymentStatus === 'pago')
       return { status: 200, body: { paymentStatus: 'pago', cardStatus: order.cardStatus || 'approved', settlementStatus: order.settlementStatus || '', duplicate: true } };
     if (Number.isInteger(input.totalCents) && input.totalCents !== order.totalCents) {

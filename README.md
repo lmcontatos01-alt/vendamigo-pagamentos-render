@@ -66,7 +66,7 @@ Variáveis: `PAYMENTS_ENABLED=false`, `EFI_ENV=homologacao`,
 `FIREBASE_PROJECT_ID=agua-e-gas-pedidos` e, como segredos (`sync: false` no
 `render.yaml`): `EFI_CLIENT_ID`, `EFI_CLIENT_SECRET`, `EFI_PIX_KEY`,
 `WEBHOOK_SECRET`, `ADMIN_TOKEN`, `FIREBASE_SERVICE_ACCOUNT_JSON`,
-`PUBLIC_BASE_URL`. Secret Files: `cert.pem` e `key.pem`.
+`PUBLIC_BASE_URL`. Secret Files PF: `cert.pem` e `key.pem`; PJ: `cert-pj.pem` e `key-pj.pem`.
 
 Firestore é acessado por service account (JWT RS256 assinado com
 `node:crypto`, REST), igual ao Worker.
@@ -166,9 +166,11 @@ fica para depois. Código pronto e **desligado**
   pedido pelo `charge_id` e reconsulta a cobrança. Status `paid` marca
   `liquidado` e só então inicia a fila de comissão de 48h; estorno/
   chargeback cancela comissão não paga. Comissão é calculada na aprovação
-  (comissão de 11% sobre produtos/serviços desde a v47; taxa do
-  provedor Pix 1,19%/cartão 3,49% sai de dentro da comissão, sem
-  cobrar duas vezes; loja recebe 89%), mas o prazo de 48h só começa
+  (comissão de 11% sobre produtos/serviços; desde a v48 o Vendamigo
+  fica com 6% e o restante líquido, depois da taxa do provedor
+  Pix 1,19%/cartão 3,49% sair da comissão, vai para as três etapas
+  2/1,5/1, sem cobrar duas vezes; loja recebe 89%; em R$ 100 no Pix:
+  loja 89,00, provedor 1,19, Vendamigo 6,00, etapas 1,69/1,27/0,85), mas o prazo de 48h só começa
   na liquidação, salvo decisão futura do dono de adiantar do caixa.
 - Credenciais API Cobranças: `EFI_CARD_CLIENT_ID`/`EFI_CARD_CLIENT_SECRET`
   se existirem, senão `EFI_CLIENT_ID`/`EFI_CLIENT_SECRET` da mesma
@@ -189,3 +191,17 @@ homologação mantendo os escopos Pix, pegar o **Identificador de Conta**
 mandar senha/chave secreta no chat). Depois: teste em homologação
 (aprovado/recusado/3DS), ligar `CARD_PAYMENTS_ENABLED=true` com aprovação
 dele e compra pequena no cartão dele digitado na tela do Vendamigo.
+
+
+## Conta Efí ativa PF/PJ
+
+`EFI_ACTIVE_ACCOUNT=pf` é o padrão e mantém certificado, credenciais e chave
+Pix da conta pessoal. A conta jurídica fica cadastrada separada com
+`EFI_PJ_CLIENT_ID`, `EFI_PJ_CLIENT_SECRET`, `EFI_PJ_PIX_KEY`,
+`EFI_PJ_CERT_PATH=/etc/secrets/cert-pj.pem` e
+`EFI_PJ_KEY_PATH=/etc/secrets/key-pj.pem`. Só trocar para
+`EFI_ACTIVE_ACCOUNT=pj` depois de teste pequeno aprovado pelo dono: a seleção
+vale inteira para token, cobrança/consulta, webhook e repasse, com caches
+separados por conta. Valor inválido volta para `pf`. O `/health` mostra
+`efiActiveAccount` e booleanos `efiPj*`/`efiPjConfigured`, sem valor de
+segredo ou chave Pix.

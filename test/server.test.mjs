@@ -7,7 +7,7 @@ import path from 'node:path';
 import {
   createServer, centsToAmount, amountToCents, txidForOrder,
   timingSafeEqual, toFsValue, fromFsValue, firstPemBlock, webhookHmac,
-  configDiagnostics, ensureWebhookRegistered, webhookDiagnostics, getStatus, createCharge, lastChargeDiagnostics, classifyChargeError, splitCalculation, efiFavorecido,
+  configDiagnostics, efiAccountConfig, ensureWebhookRegistered, webhookDiagnostics, getStatus, createCharge, lastChargeDiagnostics, classifyChargeError, splitCalculation, efiFavorecido,
   markPaid, scheduleStorePayout, executeStorePayout, handleStorePayoutWebhook, payoutIdEnvioForOrder, lastPayoutDiagnostics,
   cardEnabled, cardConfig, cardNotificationHmac, validCpf, validateCardCustomer, createCardCharge, getCardStatus, handleCardNotification,
 } from '../src/server.js';
@@ -62,7 +62,10 @@ test('desligado por padrão: health ok, resto 503', async () => {
     assert.deepEqual(await h.json(), {
       ok: true, env: 'homologacao', paymentsEnabled: false,
       config: {
+        efiActiveAccount: 'pf', efiActiveAccountValid: true,
         efiClientId: false, efiClientSecret: false, efiPixKey: false,
+        efiPjClientId: false, efiPjClientSecret: false, efiPjPixKey: false,
+        efiPjCert: false, efiPjKey: false, efiPjCertKeyMatch: false, efiPjCertValidNow: false, efiPjConfigured: false,
         webhookSecret: false, adminToken: false, publicBaseUrl: false,
         firebaseServiceAccount: false, firebaseToken: false,
         efiCert: false, efiKey: false, efiCertKeyMatch: false, efiCertValidNow: false, efiToken: false,
@@ -145,7 +148,10 @@ test('diagnóstico das chaves: só booleanos, sem expor valor', async () => {
   try {
     const ok = await configDiagnostics(env, { googleTokenCheck: async () => 'token-falso' });
     assert.deepEqual(ok, {
+      efiActiveAccount: 'pf', efiActiveAccountValid: true,
       efiClientId: true, efiClientSecret: true, efiPixKey: true,
+      efiPjClientId: false, efiPjClientSecret: false, efiPjPixKey: false,
+      efiPjCert: false, efiPjKey: false, efiPjCertKeyMatch: false, efiPjCertValidNow: false, efiPjConfigured: false,
       webhookSecret: true, adminToken: true, publicBaseUrl: true,
       firebaseServiceAccount: true, firebaseToken: true,
       efiCert: false, efiKey: true, efiCertKeyMatch: false, efiCertValidNow: false, efiToken: false,
@@ -220,6 +226,54 @@ test('diagnóstico das chaves: só booleanos, sem expor valor', async () => {
     assert.equal(invalid.firebaseToken, false);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('seleção PF/PJ: padrão e inválido ficam PF; PJ usa só dados PJ', async () => {
+  const base = {
+    EFI_CLIENT_ID: 'id-pf-falso', EFI_CLIENT_SECRET: 'segredo-pf-falso', EFI_PIX_KEY: 'chave-pf-falsa',
+    EFI_PJ_CLIENT_ID: 'id-pj-falso', EFI_PJ_CLIENT_SECRET: 'segredo-pj-falso', EFI_PJ_PIX_KEY: 'chave-pj-falsa',
+    EFI_CERT_PATH: '/nao-existe/cert.pem', EFI_KEY_PATH: '/nao-existe/key.pem',
+    EFI_PJ_CERT_PATH: '/nao-existe/cert-pj.pem', EFI_PJ_KEY_PATH: '/nao-existe/key-pj.pem',
+  };
+  assert.equal(efiAccountConfig(base).activeAccount, 'pf');
+  assert.equal(efiAccountConfig({ ...base, EFI_ACTIVE_ACCOUNT: 'outra' }).activeAccount, 'pf');
+  assert.equal(efiAccountConfig({ ...base, EFI_ACTIVE_ACCOUNT: 'outra' }).activeAccountValid, false);
+  const pj = efiAccountConfig({ ...base, EFI_ACTIVE_ACCOUNT: ' PJ ' });
+  assert.equal(pj.activeAccount, 'pj');
+  assert.equal(pj.active.clientId, 'id-pj-falso');
+  assert.equal(pj.active.pixKey, 'chave-pj-falsa');
+  assert.equal(pj.active.certPath, '/nao-existe/cert-pj.pem');
+
+  const diag = await configDiagnostics({ ...base, EFI_ACTIVE_ACCOUNT: 'pj' }, {});
+  assert.equal(diag.efiActiveAccount, 'pj');
+  assert.equal(diag.efiClientId, true);
+  assert.equal(diag.efiPjClientId, true);
+  assert.equal(diag.efiPjConfigured, false); // certificado PJ falso/ausente
+  assert.equal(JSON.stringify(diag).includes('falso'), false);
+  assert.equal(JSON.stringify(diag).includes('falsa'), false);
+
+  const order = {
+    paymentChannel: 'aplicativo', payment: 'Pix pelo aplicativo (QR Code)', status: 'novo',
+    paymentStatus: 'aguardando-provedor', totalCents: 1000, companyId: 'loja1',
+  };
+  let chargeBody = null;
+  const created = await createCharge({ ...base, EFI_ACTIVE_ACCOUNT: 'pj' }, 'pedido-pj', {
+    fsGet: async coll => coll === 'orders' ? order : null,
+    fsCommit: async () => {},
+    efiJson: async (path, init) => {
+      if (init?.method === 'PUT') { chargeBody = JSON.parse(init.body); return { status: 'ATIVA', chave: 'chave-pj-falsa', valor: { original: '10.00' }, pixCopiaECola: 'copia-pj' }; }
+      throw new Error('inesperado ' + path);
+    },
+  });
+  assert.equal(created.status, 200);
+  assert.equal(chargeBody.chave, 'chave-pj-falsa');
+
+  const paid = await markPaid({ ...base, EFI_ACTIVE_ACCOUNT: 'pj' }, 'txid-pj', {
+    efiJson: async () => ({ status: 'CONCLUIDA', chave: 'chave-pf-falsa', valor: { original: '10.00' } }),
+    fsGet: async () => null, fsQueryEquals: async () => [], fsCommit: async () => {},
+  });
+  assert.deepEqual(paid, { ignored: 'chave divergente' });
+});
+
 test('webhook automático: desligado não cadastra; ligado cadastra uma vez', async () => {
   let calls = 0;
   const deps = { registerWebhook: async () => { calls++; return { ok: true }; } };

@@ -2,8 +2,10 @@
 # NENHUM segredo neste arquivo: valores marcados sync:false são preenchidos
 # no painel do Render na hora de criar o serviço.
 # Além das variáveis abaixo, cadastrar como Secret Files no painel:
-#   cert.pem  -> montado em /etc/secrets/cert.pem
-#   key.pem   -> montado em /etc/secrets/key.pem
+#   cert.pem  -> montado em /etc/secrets/cert.pem (conta PF)
+#   key.pem   -> montado em /etc/secrets/key.pem (conta PF)
+#   cert-pj.pem -> montado em /etc/secrets/cert-pj.pem (conta PJ)
+#   key-pj.pem  -> montado em /etc/secrets/key-pj.pem (conta PJ)
 # (o código lê só o primeiro bloco PEM de cada arquivo)
 services:
   - type: web
@@ -19,6 +21,13 @@ services:
         value: "false"
       - key: EFI_ENV
         value: homologacao
+      # Conta Efí ativa: pf mantém o recebimento atual; pj só após teste aprovado.
+      - key: EFI_ACTIVE_ACCOUNT
+        value: pf
+      - key: EFI_PJ_CERT_PATH
+        value: /etc/secrets/cert-pj.pem
+      - key: EFI_PJ_KEY_PATH
+        value: /etc/secrets/key-pj.pem
       - key: FIREBASE_PROJECT_ID
         value: agua-e-gas-pedidos
       # Repasse automático ao lojista: DESLIGADO até aprovação + teste pequeno.
@@ -38,6 +47,12 @@ services:
       - key: EFI_CLIENT_SECRET
         sync: false
       - key: EFI_PIX_KEY
+        sync: false
+      - key: EFI_PJ_CLIENT_ID
+        sync: false
+      - key: EFI_PJ_CLIENT_SECRET
+        sync: false
+      - key: EFI_PJ_PIX_KEY
         sync: false
       - key: WEBHOOK_SECRET
         sync: false
