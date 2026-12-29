@@ -41,6 +41,10 @@ services:
       # Data de corte ISO: pedido pago antes dela não entra na fila.
       - key: AUTO_PAYOUT_CUTOFF_AT
         value: ""
+      - key: AI_CHAT_ENABLED
+        value: "false"
+      - key: AI_CHAT_DAILY_LIMIT
+        value: "30"
       # Cartão digitado: DESLIGADO até ativação na Efí + teste pequeno aprovado.
       - key: CARD_PAYMENTS_ENABLED
         value: "false"

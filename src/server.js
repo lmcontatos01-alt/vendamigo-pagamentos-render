@@ -258,6 +258,32 @@ export function classifyEfiTokenError(err) {
   return { status: 0, kind: 'unknown' };
 }
 const diagEfiTokenCache = new Map();
+
+// Chat "Tio Mura responde": IA de verdade só por aqui, com chave fora do
+// aplicativo. Desligado por padrão; ligar exige provedor/chave no painel,
+// custo aprovado pelo dono e a base aprovada como limite das respostas.
+export function aiChatEnabled(env) {
+  return env.AI_CHAT_ENABLED === 'true' && present(env.AI_PROVIDER_API_KEY);
+}
+const chatUsage = new Map();
+export function handleChatAsk(env, input, ip = '', now = new Date()) {
+  const question = String(input?.question || '').trim().slice(0, 300);
+  if (!question) return { status: 400, body: { error: 'pergunta vazia' } };
+  if (/\d{11,}/.test(question.replace(/\D/g, '')) || /[\w.+-]+@[\w-]+\.[\w.]+/.test(question))
+    return { status: 400, body: { error: 'nao envie documento, cartao ou e-mail no chat' } };
+  const day = now.toISOString().slice(0, 10);
+  const key = day + ':' + (ip || 'sem-ip');
+  const limit = Math.max(1, Number(env.AI_CHAT_DAILY_LIMIT || 30) || 30);
+  const used = chatUsage.get(key) || 0;
+  if (used >= limit) return { status: 429, body: { error: 'limite diario do chat', fallback: true } };
+  chatUsage.set(key, used + 1);
+  if (!aiChatEnabled(env))
+    return { status: 200, body: { enabled: false, fallback: true, answer: null } };
+  // Provedor ainda não contratado: mesmo ligado sem integração, cai para a
+  // base aprovada do aplicativo em vez de inventar resposta.
+  return { status: 200, body: { enabled: false, fallback: true, answer: null } };
+}
+
 export async function configDiagnostics(env = process.env, deps = {}) {
   const accounts = efiAccountConfig(env);
   const active = accounts.active;
@@ -297,6 +323,7 @@ export async function configDiagnostics(env = process.env, deps = {}) {
     autoPayoutDailyLimitConfigured: autoPayoutDailyLimitCents(env) > 0,
     autoPayoutCutoffConfigured: !!autoPayoutCutoff(env),
     autoPayoutPaused: await payoutPaused(env, deps).catch(() => false),
+    aiChatEnabled: aiChatEnabled(env),
     ...lastPayoutDiagnostics(),
     cardPaymentsEnabled: cardEnabled(env),
     efiAccountId: present(env.EFI_ACCOUNT_ID),
@@ -1794,6 +1821,11 @@ export function createHandler(env = process.env, deps = {}) {
         if (env.PAYMENTS_ENABLED === 'true') void ensureWebhookRegistered(env, deps);
         const config = deps.configDiagnostics ? await deps.configDiagnostics() : await configDiagnostics(env, deps);
         return sendJson(req, res, 200, { ok: true, env: env.EFI_ENV || 'homologacao', paymentsEnabled: env.PAYMENTS_ENABLED === 'true', config });
+      }
+      if (req.method === 'POST' && url.pathname === '/chat/ask') {
+        const input = await readJsonBody(req);
+        const r = handleChatAsk(env, input, req.socket?.remoteAddress || '');
+        return sendJson(req, res, r.status, r.body);
       }
       if (req.method === 'GET' && url.pathname === '/card/config')
         return sendJson(req, res, 200, cardConfig(env));

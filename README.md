@@ -227,3 +227,18 @@ vale inteira para token, cobrança/consulta, webhook e repasse, com caches
 separados por conta. Valor inválido volta para `pf`. O `/health` mostra
 `efiActiveAccount` e booleanos `efiPj*`/`efiPjConfigured`, sem valor de
 segredo ou chave Pix.
+
+## Chat "Tio Mura responde" (IA desligada)
+
+O chat do aplicativo responde pela base aprovada (regras atuais, sem
+percentual do aplicativo) e pelas respostas aprovadas pelo dono no painel.
+IA de verdade só por este backend: `POST /chat/ask`, desligada por padrão
+(`AI_CHAT_ENABLED=false`, sem chave de provedor no aplicativo nem aqui).
+Ligar exige: provedor contratado com custo inteiro aprovado pelo dono,
+`AI_PROVIDER_API_KEY` direto no painel do Render, limite diário
+(`AI_CHAT_DAILY_LIMIT`, padrão 30 por pessoa/dia), filtro de dado sensível
+(já barrado: documento/cartão/e-mail) e respostas limitadas à base
+aprovada. Sem isso, o endpoint devolve `fallback:true` e o aplicativo usa
+a base aprovada. Custo estimado para ligar: depende do provedor/modelo e
+do volume; apresentar o custo inteiro (mensalidade/mínimo + por pergunta)
+antes de qualquer aceite — nada foi assinado.

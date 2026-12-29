@@ -73,7 +73,7 @@ test('desligado por padrão: health ok, resto 503', async () => {
         efiTokenStatus: 0, efiTokenErrorKind: 'not_checked',
         webhookRegistered: false, webhookErrorKind: 'payments_disabled',
         lastChargeStatus: 0, lastChargeErrorKind: 'not_checked', lastChargeStage: '', lastChargeAt: null,
-        autoStorePayoutEnabled: false, autoPayoutDailyLimitConfigured: false, autoPayoutCutoffConfigured: false, autoPayoutPaused: false, lastPayoutStatus: 0, lastPayoutErrorKind: 'not_checked', lastPayoutAt: null,
+        autoStorePayoutEnabled: false, autoPayoutDailyLimitConfigured: false, autoPayoutCutoffConfigured: false, autoPayoutPaused: false, aiChatEnabled: false, lastPayoutStatus: 0, lastPayoutErrorKind: 'not_checked', lastPayoutAt: null,
         cardPaymentsEnabled: false, efiAccountId: false, lastCardStatus: 0, lastCardErrorKind: 'not_checked', lastCardAt: null,
       },
     });
@@ -159,7 +159,7 @@ test('diagnóstico das chaves: só booleanos, sem expor valor', async () => {
       efiTokenStatus: 0, efiTokenErrorKind: 'not_checked',
       webhookRegistered: false, webhookErrorKind: 'payments_disabled',
       lastChargeStatus: 0, lastChargeErrorKind: 'not_checked', lastChargeStage: '', lastChargeAt: null,
-        autoStorePayoutEnabled: false, autoPayoutDailyLimitConfigured: false, autoPayoutCutoffConfigured: false, autoPayoutPaused: false, lastPayoutStatus: 0, lastPayoutErrorKind: 'not_checked', lastPayoutAt: null,
+        autoStorePayoutEnabled: false, autoPayoutDailyLimitConfigured: false, autoPayoutCutoffConfigured: false, autoPayoutPaused: false, aiChatEnabled: false, lastPayoutStatus: 0, lastPayoutErrorKind: 'not_checked', lastPayoutAt: null,
         cardPaymentsEnabled: false, efiAccountId: false, lastCardStatus: 0, lastCardErrorKind: 'not_checked', lastCardAt: null,
     });
     assert.equal(JSON.stringify(ok).includes('falso'), false);
@@ -921,4 +921,19 @@ test('orçamento de serviço não aceito não gera cobrança Pix nem cartão', a
   assert.equal(r2.status, 409);
   assert.equal(r2.body.errorKind, 'quote_not_accepted');
   assert.equal(efiCalls, 0);
+});
+
+test('chat Tio Mura: IA desligada cai para base aprovada, limite e dado sensível barrados', async () => {
+  const { handleChatAsk, aiChatEnabled } = await import('../src/server.js');
+  assert.equal(aiChatEnabled({}), false);
+  assert.equal(aiChatEnabled({ AI_CHAT_ENABLED: 'true' }), false);
+  const r = handleChatAsk({}, { question: 'como ganho indicando?' }, '1.2.3.4');
+  assert.equal(r.status, 200);
+  assert.equal(r.body.enabled, false);
+  assert.equal(r.body.fallback, true);
+  assert.equal(handleChatAsk({}, { question: 'meu cpf 12345678901' }, '1.2.3.4').status, 400);
+  const env = { AI_CHAT_DAILY_LIMIT: '2' };
+  handleChatAsk(env, { question: 'oi' }, '9.9.9.9');
+  handleChatAsk(env, { question: 'oi' }, '9.9.9.9');
+  assert.equal(handleChatAsk(env, { question: 'oi' }, '9.9.9.9').status, 429);
 });
