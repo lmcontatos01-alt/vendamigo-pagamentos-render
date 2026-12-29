@@ -30,12 +30,17 @@ services:
         value: /etc/secrets/key-pj.pem
       - key: FIREBASE_PROJECT_ID
         value: agua-e-gas-pedidos
-      # Repasse automático ao lojista: DESLIGADO até aprovação + teste pequeno.
-      # Ligar exige escopo pix.send na Efí e limite de envio confirmado.
+      # Fila de repasse automático (loja até 24h, rede/vendedor 48h):
+      # DESLIGADA até PJ configurada, limite de envio liberado, tarifa
+      # confirmada, data de corte definida e teste pequeno aprovado.
       - key: AUTO_STORE_PAYOUT_ENABLED
         value: "false"
-      - key: AUTO_STORE_PAYOUT_DELAY_SECONDS
-        value: "60"
+      # Limite diário de envio Pix em centavos (0 = não envia nada).
+      - key: AUTO_PAYOUT_DAILY_LIMIT_CENTS
+        value: "0"
+      # Data de corte ISO: pedido pago antes dela não entra na fila.
+      - key: AUTO_PAYOUT_CUTOFF_AT
+        value: ""
       # Cartão digitado: DESLIGADO até ativação na Efí + teste pequeno aprovado.
       - key: CARD_PAYMENTS_ENABLED
         value: "false"

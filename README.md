@@ -100,41 +100,63 @@ commit no painel.
 
 O `/health` inclui `lastChargeStatus`, `lastChargeErrorKind`, `lastChargeStage` e `lastChargeAt`: só código HTTP, categoria genérica, etapa e hora da última tentativa de gerar Pix. Não expõe pedido, chave Pix, token, QR, copia-e-cola nem corpo/mensagem da Efí. Tentativa repetida do mesmo pedido reaproveita a cobrança existente na Efí (409 `txid_duplicado` não trava o cliente) e usa o `pixCopiaECola` da cobrança se o endpoint da imagem do QR falhar.
 
-## Repasse automático ao lojista (desligado por padrão)
+## Fila de repasse automático (desligada por padrão)
 
-Pedido do dono em 2026-12-22: assim que o Pix da compra cair, em cerca de
-1 minuto a parte líquida da loja vai automaticamente para o Pix de
-recebimento cadastrado dela; só a comissão fica na plataforma.
+Decisões do dono em 2026-12-28: conta Efí continua **opcional** para a
+empresa; quem usa outro banco recebe Pix automático da plataforma; loja
+espera no máximo **24 horas da confirmação do Pix**; rede/vendedor mantém
+**48 horas do aceite/entrega**. Preparado e testado com o repasse
+**desligado** (`AUTO_STORE_PAYOUT_ENABLED=false`), sem Pix real.
 
-Estado: código pronto e **desligado** (`AUTO_STORE_PAYOUT_ENABLED=false`,
-`AUTO_STORE_PAYOUT_DELAY_SECONDS=60`). Ao confirmar o pagamento
-(`markPaid`, reconsultando a Efí), o servidor agenda o envio
-`PUT /v3/gn/pix/:idEnvio` com `idEnvio` determinístico por pedido, trava de
-status gravada antes de enviar, um envio por vez e status no pedido
-(`agendado` → `processando` → `enviado` → `realizado` pelo webhook
-reconsultado na Efí). Pedido já dividido por split (loja com conta Efí) não
-repassa de novo. Recusa clara (limite, escopo, chave inválida) cai para
-`pendente-manual` (saque diário/fila), sem reenviar sozinho; erro
-5xx/timeout fica `processando` para webhook/consulta pelo mesmo `idEnvio`.
-Comissão da rede não vai neste envio. Se o servidor dormir/reiniciar e o
-timer se perder, consultar o pedido pago com repasse vencido dispara o envio.
+Como funciona quando ligado:
 
-**Limite da conta atual (documentação oficial Efí, conferida em
-2026-12-22):** envio Pix via API exige escopo `pix.send` (+
-`gn.pix.send.read` para consultar) e webhook na chave pagadora (já
-cadastrado). Limite diário pré-aprovado: **Efí Pro R$ 0,30** e Efí Empresas
-R$ 1,00, só para si mesmo ou contatos seguros; **alterar o limite de envio
-exige conta Efí Empresas**. Ou seja: na conta pessoa física atual o repasse
-automático de valor normal de venda será recusado por limite e cairá para
-manual. Para ligar de verdade: conta Efí Empresas (CNPJ) ou confirmação
-escrita da Efí de limite maior, escopos `pix.send`/`gn.pix.send.read` na
-aplicação Vendamigo em produção, e teste pequeno aprovado pelo dono antes
-de `AUTO_STORE_PAYOUT_ENABLED=true`. Tarifa publicada de envio Pix via API
-a confirmar no contrato da conta (comunidade Efí citou 1,19% com mínimo de
-R$ 0,50; a tabela oficial lista Pix grátis nas transferências e 1,19% no
-recebimento via API) — confirmar antes de ligar, pois tarifa de envio
-reduz o que sobra para a plataforma.
+- Coleção `payoutQueue` (escrita só pelo backend): uma obrigação por
+  pedido/loja (`loja_<orderId>`) e por comissão de rede/vendedor
+  (`comissao_<shareId>`), criação idempotente, claim transacional por
+  `updateTime`, estados `aguardando/enviando/enviado/falhou/cancelado` e
+  substados `limite`, `falta-chave`, `conferencia-incerta`, `recuperacao`.
+  Não guarda chave Pix completa (só hash para agrupar).
+- Loja: Pix pelo aplicativo pago, sem split e sem repasse anterior entra
+  com vencimento de 24h da confirmação. Cartão não entra nesse prazo.
+  Pedido dividido por split (conta Efí da loja) não entra, para não pagar
+  duas vezes.
+- Rede/vendedor: entra com o vencimento de 48h já gravado na comissão;
+  parte do dono nunca entra. Quem marcou **conta Efí** no perfil
+  (`pixIsEfi`/`storePixIsEfi`) fica elegível já no marco do aceite/entrega
+  e sai na frente da fila (caminho direto sem esperar 48h, quando ativado).
+- Agrupamento: mesma loja/pessoa, mesmo tipo e mesma chave atual num Pix
+  só, nunca esperando além do vencimento mais antigo. Loja, rede e
+  vendedor não se misturam.
+- Limite diário: `AUTO_PAYOUT_DAILY_LIMIT_CENTS` (0 = não envia). Reserva
+  contra o limite do dia (America/Bahia), vencimento antigo primeiro; sem
+  limite, fica na fila com substatus `limite` para o dono ver.
+- Data de corte `AUTO_PAYOUT_CUTOFF_AT`: a varredura de recuperação só
+  cria obrigação a partir dela, para não reenviar backlog já pago
+  manualmente. Sem data de corte, a varredura não cria obrigação antiga.
+- Cancelamento/devolução antes do envio cancela a obrigação; depois de
+  enviado vira `recoveryStatus='pendente'` sem debitar loja/pessoa
+  automaticamente. Comissão marcada paga manualmente cancela obrigação
+  ainda não enviada. Valor reservado sai do saque manual no aplicativo.
+- Erro incerto (timeout/5xx): fica `enviando/conferencia-incerta` e a
+  rodada seguinte confere na Efí pelo mesmo `idEnvio` antes de qualquer
+  novo envio. Recusa clara vira `falhou` com espera progressiva (limite/
+  negado: 6h) e libera a reserva.
+- Worker a cada 5 min (só quando ligado), endpoint interno
+  `POST /admin/payouts/process` com `Authorization: Bearer <ADMIN_TOKEN>`,
+  pausa do dono em `settings/payoutControl.paused` e recuperação após
+  sono/reinício do Render pela varredura. Logs/`/health` sem chave Pix
+  completa, segredo ou dado bancário; `/health` expõe só booleanos
+  (`autoStorePayoutEnabled`, `autoPayoutDailyLimitConfigured`,
+  `autoPayoutCutoffConfigured`, `autoPayoutPaused`).
 
+**Gates para ligar (nenhum cumprido ainda):** variáveis PJ efetivas no
+Render (`EFI_PJ_CLIENT_ID`, `EFI_PJ_CLIENT_SECRET`, `EFI_PJ_PIX_KEY` +
+certificado/chave PJ), limite de envio Pix liberado e configurado,
+escopos `pix.send`/`gn.pix.send.read` e webhook conferidos, tarifa de
+envio Pix via API confirmada no contrato e decisão de quem paga (não
+inventar valor nem pagador), `AUTO_PAYOUT_CUTOFF_AT` definido, teste
+pequeno aprovado pelo dono e PF/pagamentos intactos ou virada para PJ
+aprovada separadamente.
 
 ## Cartão de crédito digitado (desligado por padrão)
 

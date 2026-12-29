@@ -9,6 +9,7 @@ import {
   timingSafeEqual, toFsValue, fromFsValue, firstPemBlock, webhookHmac,
   configDiagnostics, efiAccountConfig, ensureWebhookRegistered, webhookDiagnostics, getStatus, createCharge, lastChargeDiagnostics, classifyChargeError, splitCalculation, efiFavorecido,
   markPaid, scheduleStorePayout, executeStorePayout, handleStorePayoutWebhook, payoutIdEnvioForOrder, lastPayoutDiagnostics,
+  enqueueStorePayout, enqueueSharePayout, processPayoutQueue, payoutObligationId, payoutGroupIdEnvio, payoutLimitDay,
   cardEnabled, cardConfig, cardNotificationHmac, validCpf, validateCardCustomer, createCardCharge, getCardStatus, handleCardNotification,
 } from '../src/server.js';
 
@@ -72,7 +73,7 @@ test('desligado por padrão: health ok, resto 503', async () => {
         efiTokenStatus: 0, efiTokenErrorKind: 'not_checked',
         webhookRegistered: false, webhookErrorKind: 'payments_disabled',
         lastChargeStatus: 0, lastChargeErrorKind: 'not_checked', lastChargeStage: '', lastChargeAt: null,
-        autoStorePayoutEnabled: false, lastPayoutStatus: 0, lastPayoutErrorKind: 'not_checked', lastPayoutAt: null,
+        autoStorePayoutEnabled: false, autoPayoutDailyLimitConfigured: false, autoPayoutCutoffConfigured: false, autoPayoutPaused: false, lastPayoutStatus: 0, lastPayoutErrorKind: 'not_checked', lastPayoutAt: null,
         cardPaymentsEnabled: false, efiAccountId: false, lastCardStatus: 0, lastCardErrorKind: 'not_checked', lastCardAt: null,
       },
     });
@@ -158,7 +159,7 @@ test('diagnóstico das chaves: só booleanos, sem expor valor', async () => {
       efiTokenStatus: 0, efiTokenErrorKind: 'not_checked',
       webhookRegistered: false, webhookErrorKind: 'payments_disabled',
       lastChargeStatus: 0, lastChargeErrorKind: 'not_checked', lastChargeStage: '', lastChargeAt: null,
-        autoStorePayoutEnabled: false, lastPayoutStatus: 0, lastPayoutErrorKind: 'not_checked', lastPayoutAt: null,
+        autoStorePayoutEnabled: false, autoPayoutDailyLimitConfigured: false, autoPayoutCutoffConfigured: false, autoPayoutPaused: false, lastPayoutStatus: 0, lastPayoutErrorKind: 'not_checked', lastPayoutAt: null,
         cardPaymentsEnabled: false, efiAccountId: false, lastCardStatus: 0, lastCardErrorKind: 'not_checked', lastCardAt: null,
     });
     assert.equal(JSON.stringify(ok).includes('falso'), false);
@@ -462,83 +463,293 @@ const paidOrder = (extra = {}) => ({
   commissionNetCents: 981, paymentFeeCents: 119, items: [], ...extra,
 });
 
-test('repasse loja: desligado não agenda nem envia; split não repassa de novo', async () => {
-  let commits = 0, sends = 0;
-  const deps = { fsCommit: async () => { commits++; }, efiJson: async () => { sends++; } };
-  const off = await scheduleStorePayout({ PAYMENTS_ENABLED: 'true' }, paidOrder(), deps);
-  assert.equal(off.skipped, 'disabled');
-  const split = await scheduleStorePayout(
-    { PAYMENTS_ENABLED: 'true', AUTO_STORE_PAYOUT_ENABLED: 'true' },
-    paidOrder({ splitStatus: 'dividido-na-hora' }), deps);
-  assert.equal(split.skipped, 'split');
-  assert.equal(commits, 0);
-  assert.equal(sends, 0);
-  assert.match(payoutIdEnvioForOrder('pedido-repasse'), /^[A-Za-z0-9]{1,35}$/);
-  assert.equal(payoutIdEnvioForOrder('pedido-repasse'), payoutIdEnvioForOrder('pedido-repasse'));
+// Firestore falso em memória com precondições (createOnly/updateTime),
+// igual ao claim transacional usado pela fila de repasses.
+function fakeDb(seed = {}) {
+  const store = new Map();
+  let clock = 0;
+  const key = (coll, id) => coll + '/' + id;
+  for (const [coll, docs] of Object.entries(seed))
+    for (const [id, data] of Object.entries(docs))
+      store.set(key(coll, id), { data: { ...data }, updateTime: 't' + (++clock) });
+  const deps = {
+    store,
+    fsGet: async (coll, id) => {
+      const doc = store.get(key(coll, id));
+      return doc ? { ...doc.data } : null;
+    },
+    fsGetRaw: async (coll, id) => {
+      const doc = store.get(key(coll, id));
+      return doc ? { id, data: { ...doc.data }, updateTime: doc.updateTime } : null;
+    },
+    fsCommit: async writes => {
+      // Valida todas as precondições antes de aplicar qualquer escrita.
+      for (const w of writes) {
+        const doc = store.get(key(w.coll, w.id));
+        if (w.createOnly && doc) { const e = new Error('exists'); e.status = 409; throw e; }
+        if (w.updateTime && (!doc || doc.updateTime !== w.updateTime)) { const e = new Error('stale'); e.status = 409; throw e; }
+        if (!w.createOnly && !doc) { const e = new Error('missing'); e.status = 404; throw e; }
+      }
+      for (const w of writes) {
+        const doc = store.get(key(w.coll, w.id)) || { data: {} };
+        store.set(key(w.coll, w.id), { data: { ...doc.data, ...w.fields }, updateTime: 't' + (++clock) });
+      }
+    },
+    fsQueryWhere: async (coll, field, op, value, limit = 200) => {
+      const out = [];
+      for (const [k, doc] of store.entries()) {
+        if (!k.startsWith(coll + '/')) continue;
+        const v = doc.data[field];
+        const match = op === 'IN' ? value.includes(v) : v === value;
+        if (match) out.push({ id: k.slice(coll.length + 1), ...doc.data, _updateTime: doc.updateTime });
+        if (out.length >= limit) break;
+      }
+      return out;
+    },
+    fsQueryEquals: async (coll, field, value) => deps.fsQueryWhere(coll, field, 'EQUAL', value, 20),
+    get: (coll, id) => store.get(key(coll, id))?.data || null,
+  };
+  return deps;
+}
+const payoutEnv = (extra = {}) => ({
+  PAYMENTS_ENABLED: 'true', AUTO_STORE_PAYOUT_ENABLED: 'true',
+  AUTO_PAYOUT_DAILY_LIMIT_CENTS: '100000', AUTO_PAYOUT_CUTOFF_AT: '2026-12-28T00:00:00.000Z',
+  EFI_PIX_KEY: 'chave-plataforma', ...extra,
+});
+const paidPixOrder = (extra = {}) => ({
+  companyId: 'loja1', status: 'novo', paymentStatus: 'pago',
+  payment: 'Pix pelo aplicativo (QR Code)', paymentChannel: 'aplicativo',
+  totalCents: 10000, paymentAmountCents: 10000, companyShareCents: 8900,
+  commissionNetCents: 981, paymentFeeCents: 119, items: [],
+  paymentUpdatedAt: '2026-12-28T12:00:00.000Z', ...extra,
 });
 
-test('repasse loja: agenda ~1 min e envia uma vez a parte líquida da loja', async () => {
-  const env = { PAYMENTS_ENABLED: 'true', AUTO_STORE_PAYOUT_ENABLED: 'true', EFI_PIX_KEY: 'chave-plataforma' };
-  let order = paidOrder();
+test('fila repasse: desligada não cria obrigação nem envia; split não entra', async () => {
+  const db = fakeDb({ companyPrivate: { loja1: { storePixKey: 'loja@exemplo.com' } } });
+  let sends = 0;
+  const deps = { ...db, efiJson: async () => { sends++; } };
+  const off = await enqueueStorePayout({ PAYMENTS_ENABLED: 'true' }, { id: 'p1', ...paidPixOrder() }, deps);
+  assert.equal(off.skipped, 'disabled');
+  const split = await enqueueStorePayout(payoutEnv(), { id: 'p1', ...paidPixOrder({ splitStatus: 'dividido-na-hora' }) }, deps);
+  assert.equal(split.skipped, 'split');
+  const proc = await processPayoutQueue({ PAYMENTS_ENABLED: 'true' }, deps);
+  assert.equal(proc.skipped, 'disabled');
+  assert.equal(db.get('payoutQueue', payoutObligationId('loja', 'p1')), null);
+  assert.equal(sends, 0);
+  assert.match(payoutIdEnvioForOrder('p1'), /^[A-Za-z0-9]{1,35}$/);
+  assert.equal(payoutGroupIdEnvio(['b', 'a'], 1), payoutGroupIdEnvio(['a', 'b'], 1));
+  assert.notEqual(payoutGroupIdEnvio(['a', 'b'], 1), payoutGroupIdEnvio(['a', 'b'], 2));
+});
+
+test('fila repasse loja: obrigação 24h, agrupa mesma loja/chave e envia uma vez', async () => {
+  const db = fakeDb({
+    companyPrivate: { loja1: { storePixKey: 'loja@exemplo.com' } },
+    orders: { p1: paidPixOrder(), p2: paidPixOrder({ totalCents: 5000, companyShareCents: 4450, commissionNetCents: 490, paymentFeeCents: 60 }) },
+    orderTracking: { p1: paidPixOrder(), p2: paidPixOrder() },
+  });
   const sends = [];
-  let timerFn = null, timerMs = null;
+  const now = new Date('2026-12-28T13:00:00.000Z');
   const deps = {
-    fsGet: async coll => coll === 'companyPrivate' ? { storePixKey: 'loja@exemplo.com' } : order,
-    fsCommit: async writes => { order = { ...order, ...writes[0].fields }; },
-    setTimeout: (fn, ms) => { timerFn = fn; timerMs = ms; return { unref() {} }; },
+    ...db, now: () => now, sweep: false,
+    efiJson: async (path, init = {}) => { sends.push([path, JSON.parse(init.body)]); return { status: 'REALIZADO', e2eId: 'E1' }; },
+  };
+  const a = await enqueueStorePayout(payoutEnv(), { id: 'p1', ...paidPixOrder() }, deps);
+  const b = await enqueueStorePayout(payoutEnv(), { id: 'p2', ...paidPixOrder({ totalCents: 5000, companyShareCents: 4450, commissionNetCents: 490, paymentFeeCents: 60 }) }, deps);
+  assert.equal(a.dueAt, '2026-12-29T12:00:00.000Z'); // 24h da confirmação do Pix
+  const again = await enqueueStorePayout(payoutEnv(), { id: 'p1', ...paidPixOrder() }, deps);
+  assert.equal(again.created, false); // idempotente
+  const summary = await processPayoutQueue(payoutEnv(), deps);
+  assert.equal(summary.sent, 2);
+  assert.equal(sends.length, 1); // agrupado num Pix só
+  assert.equal(sends[0][1].valor, '133.50');
+  assert.equal(sends[0][1].favorecido.chave, 'loja@exemplo.com');
+  const ob = db.get('payoutQueue', payoutObligationId('loja', 'p1'));
+  assert.equal(ob.status, 'enviado');
+  assert.ok(ob.paidAt);
+  assert.equal(db.get('orders', 'p1').storePayoutStatus, 'realizado');
+  // Processar de novo não reenvia.
+  const dup = await processPayoutQueue(payoutEnv(), deps);
+  assert.equal(dup.sent, 0);
+  assert.equal(sends.length, 1);
+});
+
+test('fila repasse: limite diário segura na fila e falta de chave não bloqueia outros', async () => {
+  const db = fakeDb({
+    companyPrivate: { loja1: { storePixKey: 'loja@exemplo.com' }, loja2: {} },
+    orders: {
+      p1: paidPixOrder(), p2: paidPixOrder({ companyId: 'loja2' }),
+    },
+    orderTracking: { p1: paidPixOrder(), p2: paidPixOrder({ companyId: 'loja2' }) },
+  });
+  let sends = 0;
+  const now = new Date('2026-12-28T13:00:00.000Z');
+  const deps = { ...db, now: () => now, sweep: false, efiJson: async () => { sends++; return { status: 'REALIZADO' }; } };
+  await enqueueStorePayout(payoutEnv(), { id: 'p1', ...paidPixOrder() }, deps);
+  await enqueueStorePayout(payoutEnv(), { id: 'p2', ...paidPixOrder({ companyId: 'loja2' }) }, deps);
+  // Limite menor que o repasse: nada sai, fica aguardando com substatus limite.
+  const low = await processPayoutQueue(payoutEnv({ AUTO_PAYOUT_DAILY_LIMIT_CENTS: '1000' }), deps);
+  assert.equal(low.sent, 0);
+  assert.equal(low.waitingLimit, 1);
+  assert.equal(low.waitingKey, 1);
+  assert.equal(sends, 0);
+  assert.equal(db.get('payoutQueue', payoutObligationId('loja', 'p1')).substatus, 'limite');
+  assert.equal(db.get('payoutQueue', payoutObligationId('loja', 'p2')).substatus, 'falta-chave');
+  // Sem limite configurado também não envia.
+  const none = await processPayoutQueue(payoutEnv({ AUTO_PAYOUT_DAILY_LIMIT_CENTS: '0' }), { ...deps, now: () => new Date(now.getTime() + 7 * 3600 * 1000) });
+  assert.equal(none.sent, 0);
+  assert.equal(sends, 0);
+});
+
+test('fila repasse: erro incerto confere pelo idEnvio antes de repetir', async () => {
+  const db = fakeDb({
+    companyPrivate: { loja1: { storePixKey: 'loja@exemplo.com' } },
+    orders: { p1: paidPixOrder() }, orderTracking: { p1: paidPixOrder() },
+  });
+  const now = new Date('2026-12-28T13:00:00.000Z');
+  let putCount = 0;
+  const deps = {
+    ...db, now: () => now, sweep: false,
     efiJson: async (path, init = {}) => {
-      sends.push([path, JSON.parse(init.body)]);
-      return { status: 'EM_PROCESSAMENTO', e2eId: 'E123' };
+      if (init.method === 'PUT') { putCount++; const e = new Error('timeout'); e.code = 'ETIMEDOUT'; throw e; }
+      return { status: 'REALIZADO', valor: '89.00', endToEndId: 'E9' };
     },
   };
-  const r = await scheduleStorePayout(env, order, deps);
-  assert.equal(r.scheduled, true);
-  assert.equal(r.cents, 8900);
-  assert.equal(timerMs, 60000);
-  assert.equal(order.storePayoutStatus, 'agendado');
-  // Agendar de novo não duplica.
-  const again = await scheduleStorePayout(env, order, deps);
-  assert.equal(again.skipped, 'ja_agendado');
-  timerFn();
-  await new Promise(resolve => setTimeout(resolve, 10));
-  assert.equal(sends.length, 1);
-  assert.equal(sends[0][0], '/v3/gn/pix/' + payoutIdEnvioForOrder('pedido-repasse'));
-  assert.equal(sends[0][1].valor, '89.00');
-  assert.equal(sends[0][1].favorecido.chave, 'loja@exemplo.com');
-  assert.equal(order.storePayoutStatus, 'enviado');
-  // Executar de novo não envia outra vez.
-  const dup = await executeStorePayout(env, 'pedido-repasse', deps);
-  assert.equal(dup.skipped, 'ja_enviado');
-  assert.equal(sends.length, 1);
-  // Webhook reconsulta na Efí e fecha como realizado.
-  const wh = await handleStorePayoutWebhook(env, order.storePayoutIdEnvio, {
-    ...deps,
-    fsQueryEquals: async () => [order],
-    efiJson: async () => ({ status: 'REALIZADO', valor: '89.00', endToEndId: 'E123' }),
-  });
-  assert.equal(wh.ok, true);
-  assert.equal(order.storePayoutStatus, 'realizado');
+  await enqueueStorePayout(payoutEnv(), { id: 'p1', ...paidPixOrder() }, deps);
+  const first = await processPayoutQueue(payoutEnv(), deps);
+  assert.equal(first.failed, 1);
+  let ob = db.get('payoutQueue', payoutObligationId('loja', 'p1'));
+  assert.equal(ob.status, 'enviando');
+  assert.equal(ob.substatus, 'conferencia-incerta');
+  // Próxima rodada confere na Efí e fecha sem novo PUT.
+  const later = { ...deps, now: () => new Date(now.getTime() + 20 * 60 * 1000) };
+  const second = await processPayoutQueue(payoutEnv(), later);
+  assert.equal(second.reconciled, 1);
+  assert.equal(putCount, 1);
+  ob = db.get('payoutQueue', payoutObligationId('loja', 'p1'));
+  assert.equal(ob.status, 'enviado');
+  assert.ok(ob.paidAt);
   assert.equal(lastPayoutDiagnostics().lastPayoutErrorKind, 'realizado');
 });
 
-test('repasse loja: recusa por limite vira pendente manual, sem reenviar sozinho', async () => {
-  const env = { PAYMENTS_ENABLED: 'true', AUTO_STORE_PAYOUT_ENABLED: 'true', EFI_PIX_KEY: 'chave-plataforma' };
-  let order = paidOrder({ id: 'pedido-limite', storePayoutStatus: 'agendado', storePayoutCents: 8900 });
-  let sends = 0;
+test('fila repasse: recusa clara vira falhou com retry e reserva de limite liberada', async () => {
+  const db = fakeDb({
+    companyPrivate: { loja1: { storePixKey: 'loja@exemplo.com' } },
+    orders: { p1: paidPixOrder() }, orderTracking: { p1: paidPixOrder() },
+  });
+  const now = new Date('2026-12-28T13:00:00.000Z');
   const deps = {
-    fsGet: async coll => coll === 'companyPrivate' ? { storePixKey: 'loja@exemplo.com' } : order,
-    fsCommit: async writes => { order = { ...order, ...writes[0].fields }; },
-    efiJson: async () => {
-      sends++;
-      const e = new Error('efi 422'); e.status = 422; e.efiNome = 'pagamento_negado'; throw e;
-    },
+    ...db, now: () => now, sweep: false,
+    efiJson: async () => { const e = new Error('efi 422'); e.status = 422; e.efiNome = 'pagamento_negado'; throw e; },
   };
-  const r = await executeStorePayout(env, 'pedido-limite', deps);
-  assert.equal(r.ok, false);
-  assert.equal(r.kind, 'limit_or_denied');
-  assert.equal(order.storePayoutStatus, 'pendente-manual');
-  assert.equal(order.storePayoutErrorKind, 'limit_or_denied');
-  assert.equal(sends, 1);
+  await enqueueStorePayout(payoutEnv(), { id: 'p1', ...paidPixOrder() }, deps);
+  const r = await processPayoutQueue(payoutEnv(), deps);
+  assert.equal(r.failed, 1);
+  const ob = db.get('payoutQueue', payoutObligationId('loja', 'p1'));
+  assert.equal(ob.status, 'falhou');
+  assert.equal(ob.substatus, 'limite');
+  assert.equal(ob.reservedCents, 0);
+  assert.ok(new Date(ob.nextAttemptAt) > now);
+});
+
+test('fila repasse: cancelamento antes cancela; depois de enviado vira recuperação', async () => {
+  const db = fakeDb({
+    companyPrivate: { loja1: { storePixKey: 'loja@exemplo.com' } },
+    orders: { p1: paidPixOrder(), p2: paidPixOrder() },
+    orderTracking: { p1: paidPixOrder(), p2: paidPixOrder() },
+  });
+  const now = new Date('2026-12-28T13:00:00.000Z');
+  const deps = { ...db, now: () => now, sweep: false, efiJson: async () => ({ status: 'REALIZADO', e2eId: 'E2' }) };
+  await enqueueStorePayout(payoutEnv(), { id: 'p1', ...paidPixOrder() }, deps);
+  await enqueueStorePayout(payoutEnv(), { id: 'p2', ...paidPixOrder() }, deps);
+  // p2 cancela antes do envio; p1 envia junto? Não: grupos iguais juntam os
+  // dois, então cancela p2 na loja antes de processar e ele sai do grupo.
+  await db.fsCommit([{ coll: 'orders', id: 'p2', fields: { status: 'cancelado' } }]);
+  const r = await processPayoutQueue(payoutEnv(), deps);
+  assert.equal(r.cancelled, 1);
+  assert.equal(r.sent, 1);
+  assert.equal(db.get('payoutQueue', payoutObligationId('loja', 'p2')).status, 'cancelado');
+  // Agora p1 cancela depois de enviado: pendência de recuperação, sem débito.
+  await db.fsCommit([{ coll: 'orders', id: 'p1', fields: { status: 'cancelado' } }]);
+  await processPayoutQueue(payoutEnv(), deps);
+  const ob = db.get('payoutQueue', payoutObligationId('loja', 'p1'));
+  assert.equal(ob.status, 'enviado');
+  assert.equal(ob.recoveryStatus, 'pendente');
+});
+
+test('fila repasse rede/vendedor: 48h do dueAt, agrupa por pessoa e marca comissão paga', async () => {
+  const dueAt = '2026-12-30T12:00:00.000Z';
+  const share = (id, extra = {}) => ({
+    orderId: 'p1', companyId: 'loja1', personType: 'seller', sellerId: 'vend1',
+    amountCents: 169, payoutStatus: 'pendente', paid: false, dueAt, ...extra,
+  });
+  const db = fakeDb({
+    sellerPrivate: { vend1: { pixKey: 'rede@exemplo.com' } },
+    salesRepPrivate: { rep1: { pixKey: 'rep@exemplo.com' } },
+    orders: { p1: paidPixOrder() },
+    commissionShares: {
+      p1_vend1: share('p1_vend1'),
+      p1_vend1b: share('p1_vend1b', { amountCents: 127 }),
+      p1_rep_rep1: share('p1_rep_rep1', { personType: 'salesRep', sellerId: '', salesRepId: 'rep1', amountCents: 100 }),
+      p1_owner: share('p1_owner', { personType: 'owner', sellerId: '', amountCents: 500 }),
+    },
+  });
+  const sends = [];
+  const deps = {
+    ...db, sweep: false,
+    efiJson: async (path, init = {}) => { sends.push(JSON.parse(init.body)); return { status: 'REALIZADO', e2eId: 'E3' }; },
+  };
+  for (const id of ['p1_vend1', 'p1_vend1b', 'p1_rep_rep1', 'p1_owner'])
+    await enqueueSharePayout(payoutEnv(), { id, ...db.get('commissionShares', id) }, deps);
+  assert.equal(db.get('payoutQueue', payoutObligationId('comissao', 'p1_owner')), null);
+  // Antes do vencimento de 48h nada sai.
+  const early = await processPayoutQueue(payoutEnv(), { ...deps, now: () => new Date('2026-12-29T12:00:00.000Z') });
+  assert.equal(early.sent, 0);
+  const due = await processPayoutQueue(payoutEnv(), { ...deps, now: () => new Date(dueAt) });
+  assert.equal(due.sent, 3);
+  assert.equal(sends.length, 2); // rede agrupada + vendedor
+  assert.deepEqual(sends.map(s => s.valor).sort(), ['1.00', '2.96']);
+  assert.equal(db.get('commissionShares', 'p1_vend1').payoutStatus, 'paga');
+  assert.equal(db.get('commissionShares', 'p1_vend1').paid, true);
+});
+
+test('fila repasse: conta Efí marcada sai direto sem esperar 48h; outro banco espera', async () => {
+  const startedAt = '2026-12-28T12:00:00.000Z';
+  const dueAt = '2026-12-30T12:00:00.000Z';
+  const db = fakeDb({
+    sellerPrivate: { vendEfi: { pixKey: 'efi@exemplo.com', pixIsEfi: true }, vendOutro: { pixKey: 'outro@exemplo.com' } },
+    orders: { p1: paidPixOrder() },
+    commissionShares: {
+      p1_efi: { orderId: 'p1', companyId: 'loja1', personType: 'seller', sellerId: 'vendEfi', amountCents: 169, payoutStatus: 'pendente', paid: false, payoutStartedAt: startedAt, dueAt },
+      p1_outro: { orderId: 'p1', companyId: 'loja1', personType: 'seller', sellerId: 'vendOutro', amountCents: 169, payoutStatus: 'pendente', paid: false, payoutStartedAt: startedAt, dueAt },
+    },
+  });
+  const sends = [];
+  const deps = { ...db, sweep: false, efiJson: async (path, init = {}) => { sends.push(JSON.parse(init.body)); return { status: 'REALIZADO', e2eId: 'E4' }; } };
+  for (const id of ['p1_efi', 'p1_outro'])
+    await enqueueSharePayout(payoutEnv(), { id, ...db.get('commissionShares', id) }, deps);
+  assert.equal(db.get('payoutQueue', payoutObligationId('comissao', 'p1_efi')).directEfi, true);
+  const r = await processPayoutQueue(payoutEnv(), { ...deps, now: () => new Date(startedAt) });
+  assert.equal(r.sent, 1);
+  assert.equal(sends[0].favorecido.chave, 'efi@exemplo.com');
+  assert.equal(db.get('payoutQueue', payoutObligationId('comissao', 'p1_outro')).status, 'aguardando');
+});
+
+test('fila repasse: data de corte barra backlog e pausa do dono segura envio', async () => {
+  const db = fakeDb({
+    companyPrivate: { loja1: { storePixKey: 'loja@exemplo.com' } },
+    orders: { antigo: paidPixOrder({ paymentUpdatedAt: '2026-12-20T12:00:00.000Z' }), novo: paidPixOrder() },
+    orderTracking: { antigo: paidPixOrder(), novo: paidPixOrder() },
+    settings: { payoutControl: { paused: true } },
+  });
+  let sends = 0;
+  const now = new Date('2026-12-28T13:00:00.000Z');
+  const deps = { ...db, now: () => now, efiJson: async () => { sends++; return { status: 'REALIZADO' }; } };
+  const r = await processPayoutQueue(payoutEnv(), deps);
+  assert.equal(r.queued, 1); // só o pedido novo entra na varredura
+  assert.equal(r.paused, true);
+  assert.equal(sends, 0);
+  assert.equal(db.get('payoutQueue', payoutObligationId('loja', 'antigo')), null);
+  assert.equal(payoutLimitDay(new Date('2026-12-29T01:30:00.000Z')), '2026-12-28');
 });
 
 test('markPaid agenda repasse só após pago confirmado', async () => {
